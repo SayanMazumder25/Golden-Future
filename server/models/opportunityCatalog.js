@@ -14,6 +14,78 @@ export function sanitizeStringArray(raw, maxItems, maxLen) {
     .slice(0, maxItems);
 }
 
+export const TRACK_RUBRICS = {
+  "Master's": {
+    label: "Master's Admissions Rubric",
+    focus: 'Academic degree relevance, GPA/percentage cutoffs, theoretical/math ECTS credits, GATE/GRE/English readiness, LORs/SOP & intake cycle',
+  },
+  Internship: {
+    label: 'Internship Execution Rubric',
+    focus: 'Active enrollment & graduation window, hands-on project proof, core stack execution, DSA/research fundamentals & cohort timing',
+  },
+  Job: {
+    label: 'Full-Time Hiring Rubric',
+    focus: 'Degree completion & work authorization, production system design/impact, coding & architecture depth, experience & production stack match',
+  },
+};
+
+export function inferDeadlineConfidence(opp) {
+  if (!opp) return 'Confirmed Date';
+  if (opp.windowStatus === 'Upcoming') return 'Upcoming Cycle';
+  const rawDate = String(opp.deadlineDate || '').trim();
+  if (
+    opp.windowStatus === 'Rolling' ||
+    /rolling|open now/i.test(rawDate)
+  ) {
+    return 'Rolling Window';
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+    return 'Confirmed Date';
+  }
+  return 'Rolling Window';
+}
+
+export function inferEligibilityRequirements(opp) {
+  if (opp.eligibilityRequirements) return opp.eligibilityRequirements;
+  const text = `${opp.title || ''} ${opp.organization || ''} ${opp.description || ''} ${opp.location || ''}`.toLowerCase();
+
+  if (opp.category === "Master's") {
+    if (text.includes('gate') || text.includes('iisc') || text.includes('iit ') || text.includes('ccmt') || text.includes('nit ')) {
+      if (text.includes('non-gate') || text.includes('pgee')) {
+        return 'B.Tech/B.E. CS or allied degree · IIIT PGEE exam & interview · Minimum CGPA/percentage per institute notice';
+      }
+      return 'Relevant 4-yr B.Tech/B.E. (or M.Sc) · Valid GATE CS/DA score (where required) · Minimum CGPA/percentage cutoff';
+    }
+    if (text.includes('germany') || text.includes('dresden') || text.includes('tum') || text.includes('rwth') || text.includes('saarland')) {
+      return 'Recognized B.Sc/B.Tech · Strict CS/Math ECTS module match · German grade equivalent & English (IELTS/TOEFL) proof';
+    }
+    if (text.includes('zurich') || text.includes('epfl') || text.includes('usa') || text.includes('uk') || text.includes('canada') || text.includes('singapore')) {
+      return 'High GPA standing (typically 8.5+/10 or 3.6+/4.0) · Strong LORs & SOP · Prerequisite CS/Math coursework & English test';
+    }
+    return 'Relevant Bachelor’s degree · GPA & prerequisite coursework check · Official test/language scores per intake';
+  }
+
+  if (opp.category === 'Internship') {
+    if (text.includes('research') || text.includes('fellowship') || text.includes('surge') || text.includes('iit') || text.includes('iisc') || text.includes('iiit')) {
+      return 'Currently enrolled pre-final/final-year undergrad or Master’s student · Strong academic CGPA · Faculty/project alignment';
+    }
+    return 'Currently enrolled degree student (graduating 2027/2028) · Full-time summer/semester availability · Regional work authorization';
+  }
+
+  return 'Graduating Bachelor’s/Master’s student (or 0–2 yrs exp) · Valid work authorization in role country · Core stack & CS bar';
+}
+
+export function enrichCatalogItemWithMetadata(opp, verifiedAtIso) {
+  const rubric = TRACK_RUBRICS[opp.category] || TRACK_RUBRICS.Job;
+  return {
+    ...opp,
+    trackRubricLabel: rubric.label,
+    eligibilityRequirements: inferEligibilityRequirements(opp),
+    deadlineConfidence: opp.deadlineConfidence || inferDeadlineConfidence(opp),
+    lastVerifiedAt: opp.lastVerifiedAt || verifiedAtIso || opp.discoveredAt || new Date().toISOString(),
+  };
+}
+
 export const BASE_OPPORTUNITY_CATALOG = [
   // ========================
   // MASTER'S — INDIA (IISc, IITs, IIITs, NITs)

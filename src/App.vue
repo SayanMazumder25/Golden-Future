@@ -22,6 +22,7 @@ import OverviewLandscapeView from './components/OverviewLandscapeView.vue';
 import RadarFeedView from './components/RadarFeedView.vue';
 import { auth, formatReadableError, googleProvider, testConnection } from './lib/firebase.js';
 import {
+  clearStudentResumeAndData,
   createNotification,
   getStudentProfile,
   listFitChecks,
@@ -39,6 +40,7 @@ import {
   catalogItemToUnscoredOpportunity,
   computeBaselineMatch,
   EMPTY_STUDENT_PROFILE,
+  enrichOpportunityViewModel,
   hasStudentProfileData,
 } from './utils/matching.js';
 import {
@@ -57,10 +59,18 @@ const isRegistrationFlow = ref(false);
 
 const profile = ref({ ...EMPTY_STUDENT_PROFILE });
 const opportunities = ref([]);
+const catalogMetaById = ref(new Map());
 const notifications = ref([]);
 const fitHistory = ref([]);
 const overview = ref(null);
 const schedule = ref(null);
+const digestSchedule = ref(null);
+
+const enrichedOpportunities = computed(() =>
+  opportunities.value.map((opp) =>
+    enrichOpportunityViewModel(opp, profile.value, catalogMetaById.value.get(opp.opportunityId))
+  )
+);
 
 const savingProfile = ref(false);
 const checkingNow = ref(false);
@@ -68,6 +78,71 @@ const checkError = ref(null);
 const statusBanner = ref(null);
 const fatalError = ref(null);
 const prefillFitTarget = ref(null);
+
+const clientTimeZone =
+  typeof Intl !== 'undefined'
+    ? Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Kolkata'
+    : 'Asia/Kolkata';
+
+async function syncDigestScheduleWithBackend(targetProfile, scoredList = opportunities.value, overrides = {}) {
+  const email = String(targetProfile?.email || '').trim();
+  if (!email || !email.includes('@')) return null;
+
+  try {
+    const data = await apiRequest('/api/notifications/digest-schedule', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        studentId: targetProfile.uid || 'guest',
+        recipientEmail: email,
+        studentName: targetProfile.name || 'Student',
+        enabled:
+          overrides.enabled !== undefined
+            ? Boolean(overrides.enabled)
+            : Boolean(targetProfile.notifyEmail),
+        hour: overrides.hour ?? digestSchedule.value?.hour ?? 6,
+        minute: overrides.minute ?? digestSchedule.value?.minute ?? 0,
+        timezone: overrides.timezone || digestSchedule.value?.timezone || clientTimeZone,
+        minFitScore: overrides.minFitScore ?? digestSchedule.value?.minFitScore ?? 70,
+        openOnly:
+          overrides.openOnly !== undefined
+            ? Boolean(overrides.openOnly)
+            : digestSchedule.value?.openOnly ?? true,
+        profile: targetProfile,
+        scoredOpportunities: Array.isArray(scoredList)
+          ? scoredList
+              .filter((o) => Number(o.matchScore) > 0)
+              .map((o) => ({
+                opportunityId: o.opportunityId,
+                matchScore: o.matchScore,
+                matchExplanation: o.matchExplanation,
+              }))
+          : [],
+      }),
+    });
+    if (data?.schedule) {
+      digestSchedule.value = data.schedule;
+    }
+    return data?.schedule ?? null;
+  } catch (err) {
+    console.error('Digest schedule sync note:', err);
+    return null;
+  }
+}
+
+async function fetchDigestScheduleStatus(uid, email) {
+  try {
+    const params = new URLSearchParams();
+    if (uid) params.set('studentId', uid);
+    if (email) params.set('email', email);
+    const data = await apiRequest(`/api/notifications/digest-schedule?${params.toString()}`);
+    if (data?.schedule) {
+      digestSchedule.value = data.schedule;
+    }
+  } catch {
+    // Non-fatal
+  }
+}
 
 onErrorCaptured((err) => {
   fatalError.value = formatReadableError(err) || 'An unexpected error occurred.';
@@ -90,8 +165,22 @@ watch(
   { immediate: true }
 );
 
+watch(activeTab, (tab) => {
+  if (tab === 'alerts') {
+    void fetchDigestScheduleStatus(profile.value.uid, profile.value.email);
+  }
+});
+
 async function fetchCatalogSnapshot() {
-  return apiRequest('/api/radar/catalog');
+  const data = await apiRequest('/api/radar/catalog');
+  if (Array.isArray(data?.opportunities)) {
+    const nextMap = new Map(catalogMetaById.value);
+    for (const item of data.opportunities) {
+      nextMap.set(item.opportunityId, item);
+    }
+    catalogMetaById.value = nextMap;
+  }
+  return data;
 }
 
 let cancelledMount = false;
@@ -220,6 +309,10 @@ onMounted(() => {
 
         notifications.value = savedNotifs;
         fitHistory.value = savedFits;
+
+        if (savedProfile.email) {
+          await syncDigestScheduleWithBackend(savedProfile, opportunities.value);
+        }
       }
     } catch (err) {
       checkError.value = formatReadableError(err);
@@ -241,6 +334,7 @@ async function handleGoogleSignIn() {
 async function handleSignOut() {
   await signOut(auth);
   overview.value = null;
+  digestSchedule.value = null;
   activeTab.value = 'radar';
   statusBanner.value = 'Signed out. Viewing interactive preview mode.';
 }
@@ -269,6 +363,12 @@ async function runOnDemandCheckAndScore(targetProfile, runCrawl) {
       schedule.value = data.schedule;
     }
 
+    const nextMetaMap = new Map(catalogMetaById.value);
+    for (const item of data.matchedOpportunities) {
+      nextMetaMap.set(item.opportunityId, item);
+    }
+    catalogMetaById.value = nextMetaMap;
+
     const existingStatusMap = new Map(
       opportunities.value.map((o) => [o.opportunityId, o.userStatus])
     );
@@ -284,6 +384,15 @@ async function runOnDemandCheckAndScore(targetProfile, runCrawl) {
       requiredSkills: item.requiredSkills,
       deadlineDate: item.deadlineDate,
       windowStatus: item.windowStatus,
+      deadlineConfidence: item.deadlineConfidence,
+      lastVerifiedAt: item.lastVerifiedAt,
+      trackRubricLabel: item.trackRubricLabel,
+      eligibilityRequirements: item.eligibilityRequirements,
+      hardEligibilityScore: item.hardEligibilityScore,
+      softAlignmentScore: item.softAlignmentScore,
+      eligibilityStatus: item.eligibilityStatus,
+      eligibilityNotes: item.eligibilityNotes,
+      recommendationBand: item.recommendationBand,
       sourceUrl: item.sourceUrl,
       sourceType: item.sourceType,
       matchScore: item.matchScore,
@@ -304,6 +413,9 @@ async function runOnDemandCheckAndScore(targetProfile, runCrawl) {
 
     if (firebaseUser.value) {
       await upsertTrackedOpportunities(firebaseUser.value.uid, mergedTracked);
+    }
+    if (targetProfile.email) {
+      void syncDigestScheduleWithBackend(targetProfile, mergedTracked);
     }
 
     const discoveredCount = data.newlyDiscoveredIds?.length ?? 0;
@@ -397,6 +509,7 @@ async function handleSaveProfile(updated, triggerRescore) {
     if (triggerRescore && hasStudentProfileData(nextProfile)) {
       await runOnDemandCheckAndScore(nextProfile, false);
     } else {
+      await syncDigestScheduleWithBackend(nextProfile, opportunities.value);
       statusBanner.value = 'Student profile saved.';
     }
 
@@ -409,11 +522,12 @@ async function handleSaveProfile(updated, triggerRescore) {
 }
 
 async function handleUpdateOppStatus(oppId, userStatus) {
+  const targetOpp = opportunities.value.find((o) => o.opportunityId === oppId);
   opportunities.value = opportunities.value.map((opp) =>
     opp.opportunityId === oppId ? { ...opp, userStatus } : opp
   );
   if (firebaseUser.value) {
-    await updateOpportunityStatus(firebaseUser.value.uid, oppId, userStatus);
+    await updateOpportunityStatus(firebaseUser.value.uid, oppId, userStatus, targetOpp);
   }
 }
 
@@ -455,17 +569,108 @@ async function handleRecordEmailDispatch(status, message) {
   }
 }
 
-async function handleSaveFitCheck(report) {
+async function handleSaveDigestSchedule(overrides) {
+  const saved = await syncDigestScheduleWithBackend(profile.value, opportunities.value, overrides);
+  if (!saved) {
+    throw new Error('Add a valid student email on your Profile page first.');
+  }
+  return saved;
+}
+
+async function handleRunDigestNow(overrides) {
+  const email = String(profile.value.email || '').trim();
+  const data = await apiRequest('/api/notifications/run-digest-now', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      studentId: profile.value.uid || 'guest',
+      recipientEmail: email,
+      studentName: profile.value.name || 'Student',
+      enabled: overrides?.enabled ?? true,
+      hour: overrides?.hour ?? 6,
+      minute: overrides?.minute ?? 0,
+      timezone: overrides?.timezone || clientTimeZone,
+      minFitScore: overrides?.minFitScore ?? 70,
+      openOnly: overrides?.openOnly ?? true,
+      profile: profile.value,
+      scoredOpportunities: opportunities.value
+        .filter((o) => Number(o.matchScore) > 0)
+        .map((o) => ({
+          opportunityId: o.opportunityId,
+          matchScore: o.matchScore,
+          matchExplanation: o.matchExplanation,
+        })),
+    }),
+  });
+  if (data?.schedule) {
+    digestSchedule.value = data.schedule;
+  }
+  await handleRecordEmailDispatch(
+    data.status || 'queued',
+    data.summary || data.providerMessage || 'Morning digest beat completed.'
+  );
+  return data;
+}
+
+async function handleSaveFitCheck(firestoreSafeReport, fullReport) {
   const checkId = `fit-${Date.now()}`;
-  const full = {
+  const displayItem = {
     id: checkId,
     studentId: profile.value.uid,
-    ...report,
+    ...(fullReport || firestoreSafeReport),
   };
-  fitHistory.value = [full, ...fitHistory.value];
+  fitHistory.value = [displayItem, ...fitHistory.value];
   if (firebaseUser.value && !isRegistrationFlow.value) {
-    await saveFitCheckReport(firebaseUser.value.uid, checkId, report);
+    await saveFitCheckReport(firebaseUser.value.uid, checkId, firestoreSafeReport);
   }
+}
+
+async function handleClearAllResumeAndData() {
+  const currentUid = firebaseUser.value ? firebaseUser.value.uid : profile.value.uid;
+  const fallbackName = firebaseUser.value?.displayName || profile.value.name || 'Student';
+  const fallbackEmail = firebaseUser.value?.email || profile.value.email || 'student@example.edu';
+
+  try {
+    const params = new URLSearchParams();
+    if (currentUid) params.set('studentId', currentUid);
+    if (profile.value.email) params.set('email', profile.value.email);
+    await apiRequest(`/api/notifications/digest-schedule?${params.toString()}`, {
+      method: 'DELETE',
+    });
+  } catch {
+    // Non-fatal if no schedule existed
+  }
+
+  if (firebaseUser.value) {
+    await clearStudentResumeAndData(firebaseUser.value.uid, fallbackName, fallbackEmail);
+  }
+
+  profile.value = {
+    ...EMPTY_STUDENT_PROFILE,
+    uid: firebaseUser.value ? firebaseUser.value.uid : 'guest',
+    name: firebaseUser.value?.displayName || '',
+    email: firebaseUser.value?.email || '',
+    notifyInApp: false,
+    notifyBrowser: false,
+    notifyEmail: false,
+  };
+  notifications.value = [];
+  fitHistory.value = [];
+  overview.value = null;
+  digestSchedule.value = null;
+
+  try {
+    const catalogData = await fetchCatalogSnapshot();
+    schedule.value = catalogData.schedule;
+    opportunities.value = (catalogData.opportunities || []).map((o) =>
+      catalogItemToUnscoredOpportunity(o, profile.value.uid)
+    );
+  } catch {
+    opportunities.value = [];
+  }
+
+  statusBanner.value =
+    'Deleted your resume fields, shortlist history, fit assessments, alerts, and 06:00 AM email schedule.';
 }
 
 async function handleDiscoverCustom(queryText, category, preferredLocation) {
@@ -500,6 +705,14 @@ async function handleDiscoverCustom(queryText, category, preferredLocation) {
       requiredSkills: item.requiredSkills,
       deadlineDate: item.deadlineDate,
       windowStatus: item.windowStatus,
+      deadlineConfidence: item.deadlineConfidence,
+      lastVerifiedAt: item.lastVerifiedAt,
+      trackRubricLabel: item.trackRubricLabel,
+      hardEligibilityScore: item.hardEligibilityScore,
+      softAlignmentScore: item.softAlignmentScore,
+      eligibilityStatus: item.eligibilityStatus,
+      eligibilityNotes: item.eligibilityNotes,
+      recommendationBand: item.recommendationBand,
       sourceUrl: item.sourceUrl,
       sourceType: item.sourceType,
       matchScore: item.matchScore,
@@ -513,7 +726,7 @@ async function handleDiscoverCustom(queryText, category, preferredLocation) {
     if (firebaseUser.value) {
       await upsertTrackedOpportunities(firebaseUser.value.uid, [newTracked]);
     }
-    statusBanner.value = `Added & scored ${newTracked.organization} — ${newTracked.title} (${newTracked.matchScore}% fit).`;
+    statusBanner.value = `Added & scored ${newTracked.organization} — ${newTracked.title} (${newTracked.matchScore}% fit · ${newTracked.recommendationBand}).`;
   } catch (err) {
     checkError.value = formatReadableError(err);
   }
@@ -780,7 +993,7 @@ function openFitCheckFor(targetName, category) {
 
         <RadarFeedView
           v-if="activeTab === 'radar'"
-          :opportunities="opportunities"
+          :opportunities="enrichedOpportunities"
           :active-tracks="profile.targetTracks"
           :has-profile="hasStudentProfileData(profile)"
           :schedule="schedule"
@@ -818,10 +1031,13 @@ function openFitCheckFor(targetName, category) {
           v-if="activeTab === 'alerts'"
           :profile="profile"
           :notifications="notifications"
-          :opportunities="opportunities"
+          :opportunities="enrichedOpportunities"
+          :digest-schedule="digestSchedule"
           :on-mark-read="handleMarkNotifRead"
           :on-delete-notification="handleDeleteNotif"
           :on-record-email-dispatch="handleRecordEmailDispatch"
+          :on-save-digest-schedule="handleSaveDigestSchedule"
+          :on-run-digest-now="handleRunDigestNow"
           @browser-permission-changed="() => (statusBanner = 'Updated browser notification permission status.')"
         />
 
@@ -833,6 +1049,7 @@ function openFitCheckFor(targetName, category) {
           :is-authenticated="Boolean(firebaseUser)"
           :saving="savingProfile"
           :on-save-profile="handleSaveProfile"
+          :on-clear-all-data="handleClearAllResumeAndData"
           @request-sign-in="authModalOpen = true"
         />
       </main>

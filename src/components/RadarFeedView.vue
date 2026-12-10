@@ -62,6 +62,8 @@ const trackFilter = ref('All');
 const locationFilter = ref('All');
 const hostFilter = ref('all');
 const fitFilter = ref('all');
+const viewMode = ref('all');
+const showShortlistPanel = ref(true);
 const openNowOnly = ref(false);
 const searchQuery = ref('');
 const expandedId = ref(null);
@@ -94,6 +96,29 @@ function getWindowBadgeClasses(status) {
     default:
       return 'text-slate-700 bg-slate-100 border-slate-200';
   }
+}
+
+function getBandTextClass(band) {
+  if (band === 'Strong Fit / Target') return 'text-emerald-700';
+  if (band === 'Stretch / Reach') return 'text-indigo-700';
+  return 'text-amber-700';
+}
+
+function getEligibilityTextClass(status) {
+  if (status === 'Likely Eligible') return 'text-emerald-700';
+  if (status === 'Eligibility Gap') return 'text-rose-700';
+  return 'text-amber-700';
+}
+
+function formatDeadlineLabel(opp) {
+  const conf = opp.deadlineConfidence || (opp.windowStatus === 'Upcoming' ? 'Upcoming Cycle' : 'Confirmed Date');
+  if (conf === 'Rolling Window') {
+    return opp.deadlineDate === 'Open Now (Live)' ? 'Rolling · Open Now' : 'Rolling Window';
+  }
+  if (conf === 'Upcoming Cycle') {
+    return `Upcoming Cycle (est. ${opp.deadlineDate})`;
+  }
+  return `Confirmed: ${opp.deadlineDate}`;
 }
 
 function matchesLocationFilter(location, filter) {
@@ -200,15 +225,45 @@ function resetFilters() {
   locationFilter.value = 'All';
   hostFilter.value = 'all';
   fitFilter.value = 'all';
+  viewMode.value = 'all';
   openNowOnly.value = false;
   searchQuery.value = '';
 }
 
+const savedAndAppliedAll = computed(() =>
+  props.opportunities
+    .filter((opp) => opp.userStatus === 'saved' || opp.userStatus === 'applied')
+    .sort((a, b) => {
+      if (a.userStatus !== b.userStatus) {
+        return a.userStatus === 'saved' ? -1 : 1;
+      }
+      return b.matchScore - a.matchScore;
+    })
+);
+
+const savedOnlyCount = computed(
+  () => props.opportunities.filter((o) => o.userStatus === 'saved').length
+);
+
+const appliedOnlyCount = computed(
+  () => props.opportunities.filter((o) => o.userStatus === 'applied').length
+);
+
 const visibleOpportunities = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
+  const isShortlistView = viewMode.value !== 'all' || fitFilter.value === 'saved';
+
   return props.opportunities
     .filter((opp) => opp.userStatus !== 'dismissed')
-    .filter((opp) => props.activeTracks.includes(opp.category))
+    .filter((opp) => {
+      if (viewMode.value === 'saved') return opp.userStatus === 'saved';
+      if (viewMode.value === 'applied') return opp.userStatus === 'applied';
+      if (viewMode.value === 'saved_applied') {
+        return opp.userStatus === 'saved' || opp.userStatus === 'applied';
+      }
+      return true;
+    })
+    .filter((opp) => (isShortlistView ? true : props.activeTracks.includes(opp.category)))
     .filter((opp) => (trackFilter.value === 'All' ? true : opp.category === trackFilter.value))
     .filter((opp) => matchesLocationFilter(opp.location, locationFilter.value))
     .filter((opp) => {
@@ -217,8 +272,15 @@ const visibleOpportunities = computed(() => {
       return true;
     })
     .filter((opp) => {
-      if (fitFilter.value === 'strong') return props.hasProfile && opp.matchScore >= 75;
-      if (fitFilter.value === 'good') return props.hasProfile && opp.matchScore >= 55;
+      if (fitFilter.value === 'target') {
+        return props.hasProfile && opp.recommendationBand === 'Strong Fit / Target';
+      }
+      if (fitFilter.value === 'stretch') {
+        return props.hasProfile && opp.recommendationBand === 'Stretch / Reach';
+      }
+      if (fitFilter.value === 'bridge') {
+        return props.hasProfile && opp.recommendationBand === 'Bridge Gaps First';
+      }
       if (fitFilter.value === 'saved') {
         return opp.userStatus === 'saved' || opp.userStatus === 'applied';
       }
@@ -235,6 +297,8 @@ const visibleOpportunities = computed(() => {
         opp.organization,
         opp.location,
         opp.category,
+        opp.trackRubricLabel || '',
+        opp.recommendationBand || '',
         ...(opp.domainTags || []),
         ...(opp.requiredSkills || []),
       ]
@@ -257,12 +321,24 @@ const stats = computed(() => {
   return {
     totalMatched: activeList.length,
     closingSoon: activeList.filter((o) => o.windowStatus === 'Closing Soon').length,
-    strongFits: props.hasProfile ? activeList.filter((o) => o.matchScore >= 75).length : null,
-    savedOrApplied: activeList.filter(
-      (o) => o.userStatus === 'saved' || o.userStatus === 'applied'
-    ).length,
+    targetCount: props.hasProfile
+      ? activeList.filter((o) => o.recommendationBand === 'Strong Fit / Target').length
+      : null,
+    stretchCount: props.hasProfile
+      ? activeList.filter((o) => o.recommendationBand === 'Stretch / Reach').length
+      : null,
+    savedOrApplied: savedAndAppliedAll.value.length,
   };
 });
+
+function toggleShortlistView() {
+  if (viewMode.value === 'saved_applied') {
+    viewMode.value = 'all';
+    if (fitFilter.value === 'saved') fitFilter.value = 'all';
+  } else {
+    viewMode.value = 'saved_applied';
+  }
+}
 </script>
 
 <template>
@@ -357,21 +433,231 @@ const stats = computed(() => {
         </p>
       </div>
       <div class="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4 min-w-0">
-        <p class="text-xs font-medium text-slate-500">Strong Fits (75%+)</p>
-        <p class="font-mono tabular-nums text-2xl font-semibold text-emerald-700 mt-1">
-          {{ stats.strongFits === null ? '—' : stats.strongFits }}
+        <p class="text-xs font-medium text-slate-500">Target / Stretch Split</p>
+        <p
+          v-if="stats.targetCount !== null"
+          class="font-mono tabular-nums text-lg sm:text-xl font-semibold text-emerald-700 mt-1.5"
+        >
+          {{ stats.targetCount }} Target <span class="text-slate-400 font-normal">·</span>
+          <span class="text-indigo-700">{{ stats.stretchCount }} Stretch</span>
+        </p>
+        <p v-else class="font-mono tabular-nums text-2xl font-semibold text-slate-400 mt-1">
+          —
         </p>
       </div>
-      <div class="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4 min-w-0">
-        <p class="text-xs font-medium text-slate-500">Saved &amp; Applied</p>
+      <button
+        type="button"
+        :class="[
+          'text-left rounded-xl p-3.5 sm:p-4 min-w-0 border transition-colors',
+          viewMode === 'saved_applied' || viewMode === 'saved' || viewMode === 'applied'
+            ? 'bg-indigo-50/70 border-indigo-400'
+            : 'bg-white border-slate-200 hover:border-indigo-300',
+        ]"
+        @click="toggleShortlistView"
+      >
+        <div class="flex items-center justify-between gap-2">
+          <p class="text-xs font-medium text-slate-600 truncate">Saved &amp; Applied</p>
+          <span class="text-[11px] font-medium text-indigo-700 whitespace-nowrap shrink-0">
+            {{ viewMode === 'saved_applied' ? 'Show All' : 'View List' }}
+          </span>
+        </div>
         <p class="font-mono tabular-nums text-2xl font-semibold text-indigo-700 mt-1">
           {{ stats.savedOrApplied }}
         </p>
-      </div>
+      </button>
     </div>
+
+    <!-- Radar & Decision Aid Advisory Strip -->
+    <div class="bg-slate-100/80 border border-slate-200 rounded-xl px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600 min-w-0">
+      <span class="break-words">
+        <strong class="text-slate-800">Eligibility Radar &amp; Decision Aid:</strong>
+        Scores separate hard prerequisites (GPA, grad year, tests, work auth) from skill alignment under each track&apos;s rubric. Deadlines and rolling cutoffs can shift—confirm final criteria on the official portal before submitting.
+      </span>
+      <span class="font-mono tabular-nums text-[11px] text-slate-500 whitespace-nowrap shrink-0">
+        Last verified: {{ formatTimestamp(schedule?.lastCrawlAt) }}
+      </span>
+    </div>
+
+    <!-- Dashboard Saved & Applied Shortlist Panel -->
+    <section
+      v-if="viewMode === 'all'"
+      class="bg-white border border-slate-200 rounded-xl overflow-hidden min-w-0"
+    >
+      <div class="px-4 sm:px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-2 min-w-0">
+          <Bookmark class="w-4 h-4 text-indigo-600 shrink-0" />
+          <h2 class="font-display text-sm sm:text-base font-semibold text-slate-900">
+            Your Saved &amp; Applied Shortlist ({{ savedAndAppliedAll.length }})
+          </h2>
+          <span class="text-xs text-slate-500">
+            {{ savedOnlyCount }} saved · {{ appliedOnlyCount }} applied
+          </span>
+        </div>
+
+        <div class="flex items-center gap-2 shrink-0">
+          <button
+            v-if="savedAndAppliedAll.length > 0"
+            type="button"
+            class="px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50 rounded-md transition-colors whitespace-nowrap"
+            @click="viewMode = 'saved_applied'"
+          >
+            Focus Shortlist
+          </button>
+          <button
+            v-if="savedAndAppliedAll.length > 0"
+            type="button"
+            class="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-md transition-colors whitespace-nowrap"
+            @click="showShortlistPanel = !showShortlistPanel"
+          >
+            {{ showShortlistPanel ? 'Hide' : 'Show' }}
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="savedAndAppliedAll.length === 0"
+        class="px-4 sm:px-5 py-4 text-xs sm:text-sm text-slate-500"
+      >
+        No saved or applied opportunities yet. Click <strong>Save</strong> or <strong>Mark Applied</strong> on any card below to keep your personal shortlist pinned right here.
+      </div>
+
+      <div
+        v-else-if="showShortlistPanel"
+        class="divide-y divide-slate-200 max-h-96 overflow-y-auto"
+      >
+        <div
+          v-for="item in savedAndAppliedAll"
+          :key="`short-${item.opportunityId}`"
+          class="px-4 sm:px-5 py-3.5 hover:bg-slate-50/70 transition-colors flex flex-col md:flex-row md:items-center justify-between gap-3 min-w-0"
+        >
+          <div class="space-y-1 min-w-0">
+            <div class="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+              <span
+                :class="[
+                  'font-semibold',
+                  item.userStatus === 'applied' ? 'text-emerald-700' : 'text-indigo-700',
+                ]"
+              >
+                {{ item.userStatus === 'applied' ? 'Applied' : 'Saved' }}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span class="font-medium text-slate-700">{{ item.category }}</span>
+              <span aria-hidden="true">·</span>
+              <span class="text-slate-800 font-medium break-words">{{ item.organization }}</span>
+              <span aria-hidden="true">·</span>
+              <span class="font-mono tabular-nums">Due {{ item.deadlineDate }}</span>
+              <template v-if="item.matchScore > 0">
+                <span aria-hidden="true">·</span>
+                <span class="font-mono tabular-nums font-semibold text-slate-800">
+                  {{ item.matchScore }}% fit
+                </span>
+              </template>
+            </div>
+            <p class="text-sm font-semibold text-slate-900 break-words">
+              {{ item.title }}
+            </p>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap"
+              @click="
+                onUpdateStatus(
+                  item.opportunityId,
+                  item.userStatus === 'applied' ? 'saved' : 'applied'
+                )
+              "
+            >
+              <CheckCircle2 class="w-3.5 h-3.5 text-emerald-700" />
+              {{ item.userStatus === 'applied' ? 'Move to Saved' : 'Mark Applied' }}
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap"
+              @click="emit('run-fit-check-for', `${item.organization} — ${item.title}`, item.category)"
+            >
+              <Target class="w-3.5 h-3.5" />
+              Fit Check
+            </button>
+            <button
+              type="button"
+              class="px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:text-rose-700 transition-colors whitespace-nowrap"
+              @click="onUpdateStatus(item.opportunityId, 'new')"
+            >
+              Remove
+            </button>
+            <a
+              v-if="item.sourceUrl && /^https?:\/\//i.test(item.sourceUrl)"
+              :href="item.sourceUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1 text-xs font-medium text-indigo-700 hover:text-indigo-800 whitespace-nowrap"
+            >
+              Portal
+              <ExternalLink class="w-3 h-3" />
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <!-- Filter & Search Toolbar -->
     <div class="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-4 space-y-3 min-w-0">
+      <!-- View Mode Switcher -->
+      <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+        <div class="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg max-w-full">
+          <button
+            type="button"
+            :class="[
+              'px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap',
+              viewMode === 'all'
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900',
+            ]"
+            @click="viewMode = 'all'; if (fitFilter === 'saved') fitFilter = 'all';"
+          >
+            All Feed
+          </button>
+          <button
+            type="button"
+            :class="[
+              'px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap',
+              viewMode === 'saved_applied'
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900',
+            ]"
+            @click="viewMode = 'saved_applied'"
+          >
+            Saved &amp; Applied ({{ savedAndAppliedAll.length }})
+          </button>
+          <button
+            type="button"
+            :class="[
+              'px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap',
+              viewMode === 'saved'
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900',
+            ]"
+            @click="viewMode = 'saved'"
+          >
+            Saved ({{ savedOnlyCount }})
+          </button>
+          <button
+            type="button"
+            :class="[
+              'px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap',
+              viewMode === 'applied'
+                ? 'bg-white text-slate-900 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900',
+            ]"
+            @click="viewMode = 'applied'"
+          >
+            Applied ({{ appliedOnlyCount }})
+          </button>
+        </div>
+      </div>
+
       <div class="flex flex-col xl:flex-row xl:items-center justify-between gap-3 min-w-0">
         <div class="flex flex-wrap items-center gap-2 sm:gap-2.5 min-w-0">
           <!-- Segmented Track Filter -->
@@ -449,17 +735,18 @@ const stats = computed(() => {
             Open Right Now Only
           </button>
 
-          <!-- Match Fit Filter -->
+          <!-- Recommendation Band Filter -->
           <div class="inline-flex items-center gap-1.5 w-full sm:w-auto">
             <SlidersHorizontal class="w-3.5 h-3.5 text-slate-400 shrink-0" />
             <select
               v-model="fitFilter"
-              aria-label="Filter by match fit"
+              aria-label="Filter by recommendation band"
               class="w-full sm:w-auto rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 focus:border-indigo-600 focus:outline-none"
             >
-              <option value="all">All Match Scores</option>
-              <option value="strong">Strong Fit (75%+)</option>
-              <option value="good">Good Fit (55%+)</option>
+              <option value="all">All Bands (Target + Stretch)</option>
+              <option value="target">Strong Fit / Target</option>
+              <option value="stretch">Stretch / Reach</option>
+              <option value="bridge">Bridge Gaps First</option>
               <option value="saved">Saved &amp; Applied Only</option>
             </select>
           </div>
@@ -552,7 +839,7 @@ const stats = computed(() => {
         <div class="flex flex-col lg:flex-row lg:items-start justify-between gap-4 min-w-0">
           <div class="space-y-1.5 min-w-0">
             <div class="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-              <span class="font-semibold text-slate-700">{{ opp.category }}</span>
+              <span class="font-semibold text-slate-800">{{ opp.category }}</span>
               <span aria-hidden="true">·</span>
               <span class="font-medium text-slate-800 break-words">{{ opp.organization }}</span>
               <span aria-hidden="true">·</span>
@@ -561,7 +848,17 @@ const stats = computed(() => {
                 {{ opp.location }}
               </span>
               <span aria-hidden="true">·</span>
-              <span>{{ opp.sourceType }}</span>
+              <span class="text-slate-600">{{ opp.trackRubricLabel }}</span>
+              <template v-if="hasProfile && opp.matchScore > 0">
+                <span aria-hidden="true">·</span>
+                <span :class="['font-semibold', getBandTextClass(opp.recommendationBand)]">
+                  {{ opp.recommendationBand }}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span :class="['font-medium', getEligibilityTextClass(opp.eligibilityStatus)]">
+                  {{ opp.eligibilityStatus }}
+                </span>
+              </template>
             </div>
 
             <h3 class="font-display text-base sm:text-lg font-semibold text-slate-900 leading-snug break-words">
@@ -573,8 +870,16 @@ const stats = computed(() => {
             </p>
 
             <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 pt-1 break-words">
-              <span class="text-slate-700 font-medium">Prerequisites:</span>
+              <span class="text-slate-700 font-medium">Core Stack / Topics:</span>
               <span>{{ (opp.requiredSkills || []).join(' · ') }}</span>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500 break-words">
+              <span>{{ opp.sourceType }}</span>
+              <span aria-hidden="true">·</span>
+              <span class="font-mono tabular-nums">
+                Last checked: {{ formatTimestamp(opp.lastVerifiedAt || schedule?.lastCrawlAt) }}
+              </span>
             </div>
           </div>
 
@@ -583,17 +888,17 @@ const stats = computed(() => {
             <div class="flex items-center gap-3">
               <div class="text-left lg:text-right">
                 <span class="block text-[11px] font-medium text-slate-500">
-                  Resume Fit
+                  Calibrated Fit
                 </span>
                 <span
                   v-if="opp.matchScore > 0"
                   :class="[
                     'font-mono tabular-nums text-xl font-semibold',
-                    opp.matchScore >= 75
+                    opp.matchScore >= 73
                       ? 'text-emerald-700'
                       : opp.matchScore >= 55
                       ? 'text-indigo-700'
-                      : 'text-slate-700',
+                      : 'text-amber-700',
                   ]"
                 >
                   {{ opp.matchScore }}%
@@ -601,10 +906,16 @@ const stats = computed(() => {
                 <span v-else class="font-mono tabular-nums text-sm font-medium text-slate-400">
                   Not scored
                 </span>
+                <span
+                  v-if="hasProfile && opp.matchScore > 0"
+                  class="block font-mono tabular-nums text-[11px] text-slate-500 mt-0.5"
+                >
+                  Eligibility {{ opp.hardEligibilityScore }}% · Skills {{ opp.softAlignmentScore }}%
+                </span>
               </div>
             </div>
 
-            <div class="flex flex-wrap items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2 lg:justify-end">
               <span
                 :class="[
                   'inline-flex items-center px-2.5 py-0.5 text-xs font-medium rounded-md border',
@@ -614,7 +925,7 @@ const stats = computed(() => {
                 {{ opp.windowStatus }}
               </span>
               <span class="font-mono tabular-nums text-xs text-slate-600">
-                Due {{ opp.deadlineDate }}
+                {{ formatDeadlineLabel(opp) }}
               </span>
             </div>
           </div>
@@ -667,11 +978,11 @@ const stats = computed(() => {
             >
               <template v-if="expandedId === opp.opportunityId">
                 <ChevronUp class="w-3.5 h-3.5" />
-                Hide Breakdown
+                Hide Criteria
               </template>
               <template v-else>
                 <ChevronDown class="w-3.5 h-3.5" />
-                Skill Breakdown
+                Criteria &amp; Gaps
               </template>
             </button>
           </div>
@@ -694,8 +1005,8 @@ const stats = computed(() => {
               <span>
                 {{
                   opp.windowStatus === 'Upcoming'
-                    ? 'Program Info (Opens Later)'
-                    : 'Apply / Official Portal'
+                    ? 'Official Portal (Opens Later)'
+                    : 'Verify & Apply on Portal'
                 }}
               </span>
               <ExternalLink class="w-3.5 h-3.5" />
@@ -708,31 +1019,47 @@ const stats = computed(() => {
 
         <div
           v-if="expandedId === opp.opportunityId"
-          class="mt-3 pt-3 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs"
+          class="mt-3 pt-3 border-t border-slate-200 space-y-3 text-xs"
         >
-          <div>
-            <p class="font-semibold text-emerald-800 mb-1">
-              Verified Resume Matches ({{ (opp.matchedSkills || []).length }})
-            </p>
-            <p class="text-slate-600">
-              {{
-                (opp.matchedSkills || []).length > 0
-                  ? opp.matchedSkills.join(' · ')
-                  : 'Domain & academic alignment'
-              }}
+          <div class="rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5 space-y-1">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-semibold text-slate-800">
+                Hard Eligibility &amp; Prerequisites ({{ opp.trackRubricLabel }})
+              </span>
+              <span :class="['font-semibold', getEligibilityTextClass(opp.eligibilityStatus)]">
+                {{ opp.eligibilityStatus }}
+              </span>
+            </div>
+            <p class="text-slate-600 leading-relaxed break-words">
+              {{ opp.eligibilityNotes }}
             </p>
           </div>
-          <div>
-            <p class="font-semibold text-amber-800 mb-1">
-              Prerequisites / Areas to Highlight ({{ (opp.missingSkills || []).length }})
-            </p>
-            <p class="text-slate-600">
-              {{
-                (opp.missingSkills || []).length > 0
-                  ? opp.missingSkills.join(' · ')
-                  : 'No major missing prerequisites detected'
-              }}
-            </p>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <p class="font-semibold text-emerald-800 mb-1">
+                Verified Resume Matches ({{ (opp.matchedSkills || []).length }})
+              </p>
+              <p class="text-slate-600">
+                {{
+                  (opp.matchedSkills || []).length > 0
+                    ? opp.matchedSkills.join(' · ')
+                    : 'Domain & academic alignment'
+                }}
+              </p>
+            </div>
+            <div>
+              <p class="font-semibold text-amber-800 mb-1">
+                Concrete Gaps to Close ({{ (opp.missingSkills || []).length }})
+              </p>
+              <p class="text-slate-600">
+                {{
+                  (opp.missingSkills || []).length > 0
+                    ? opp.missingSkills.join(' · ')
+                    : 'No major missing skills detected; focus on GPA/proof differentiation'
+                }}
+              </p>
+            </div>
           </div>
         </div>
       </div>

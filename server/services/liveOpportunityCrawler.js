@@ -1,3 +1,5 @@
+import { enrichCatalogItemWithMetadata } from '../models/opportunityCatalog.js';
+
 const urlVerificationCache = new Map();
 const URL_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
@@ -152,6 +154,7 @@ async function fetchGreenhouseBoard(cfg) {
     if (!res.ok) return [];
     const data = await res.json();
     const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+    const verifiedNow = new Date().toISOString();
 
     const filtered = jobs
       .filter((j) => j.title && j.absolute_url && isEngineeringOrStudentRole(j.title))
@@ -166,21 +169,26 @@ async function fetchGreenhouseBoard(cfg) {
       const title = String(j.title).trim().slice(0, 180);
       const location = String(j.location?.name || cfg.defaultRegion).slice(0, 120);
       const inferred = inferSkillsAndDomains(title);
-      return {
-        opportunityId: `live-gh-${cfg.board}-${j.id ?? Math.random().toString(36).slice(2, 8)}`,
-        title,
-        organization: cfg.organization,
-        category: inferred.category,
-        location,
-        domainTags: inferred.domainTags,
-        requiredSkills: inferred.requiredSkills,
-        deadlineDate: 'Open Now (Live)',
-        windowStatus: 'Open',
-        sourceUrl: String(j.absolute_url).slice(0, 500),
-        sourceType: 'Scheduled Crawl',
-        description: `Live open requisition verified directly from ${cfg.organization}'s official careers board (${location}).`,
-        discoveredAt: j.updated_at ? new Date(j.updated_at).toISOString() : new Date().toISOString(),
-      };
+      return enrichCatalogItemWithMetadata(
+        {
+          opportunityId: `live-gh-${cfg.board}-${j.id ?? Math.random().toString(36).slice(2, 8)}`,
+          title,
+          organization: cfg.organization,
+          category: inferred.category,
+          location,
+          domainTags: inferred.domainTags,
+          requiredSkills: inferred.requiredSkills,
+          deadlineDate: 'Open Now (Live)',
+          windowStatus: 'Open',
+          deadlineConfidence: 'Rolling Window',
+          sourceUrl: String(j.absolute_url).slice(0, 500),
+          sourceType: 'Scheduled Crawl',
+          description: `Live open requisition verified directly from ${cfg.organization}'s official careers board (${location}).`,
+          discoveredAt: j.updated_at ? new Date(j.updated_at).toISOString() : verifiedNow,
+          lastVerifiedAt: verifiedNow,
+        },
+        verifiedNow
+      );
     });
   } catch {
     return [];
@@ -200,6 +208,7 @@ async function fetchAshbyBoard(cfg) {
     if (!res.ok) return [];
     const data = await res.json();
     const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+    const verifiedNow = new Date().toISOString();
 
     const filtered = jobs
       .filter(
@@ -220,21 +229,26 @@ async function fetchAshbyBoard(cfg) {
       const title = String(j.title).trim().slice(0, 180);
       const location = String(j.location || cfg.defaultRegion).slice(0, 120);
       const inferred = inferSkillsAndDomains(title);
-      return {
-        opportunityId: `live-ashby-${cfg.board}-${j.id ?? Math.random().toString(36).slice(2, 8)}`,
-        title,
-        organization: cfg.organization,
-        category: inferred.category,
-        location,
-        domainTags: inferred.domainTags,
-        requiredSkills: inferred.requiredSkills,
-        deadlineDate: 'Open Now (Live)',
-        windowStatus: 'Open',
-        sourceUrl: String(j.jobUrl).slice(0, 500),
-        sourceType: 'Scheduled Crawl',
-        description: `Live open requisition verified directly from ${cfg.organization}'s official careers board (${location}).`,
-        discoveredAt: j.publishedAt ? new Date(j.publishedAt).toISOString() : new Date().toISOString(),
-      };
+      return enrichCatalogItemWithMetadata(
+        {
+          opportunityId: `live-ashby-${cfg.board}-${j.id ?? Math.random().toString(36).slice(2, 8)}`,
+          title,
+          organization: cfg.organization,
+          category: inferred.category,
+          location,
+          domainTags: inferred.domainTags,
+          requiredSkills: inferred.requiredSkills,
+          deadlineDate: 'Open Now (Live)',
+          windowStatus: 'Open',
+          deadlineConfidence: 'Rolling Window',
+          sourceUrl: String(j.jobUrl).slice(0, 500),
+          sourceType: 'Scheduled Crawl',
+          description: `Live open requisition verified directly from ${cfg.organization}'s official careers board (${location}).`,
+          discoveredAt: j.publishedAt ? new Date(j.publishedAt).toISOString() : verifiedNow,
+          lastVerifiedAt: verifiedNow,
+        },
+        verifiedNow
+      );
     });
   } catch {
     return [];
@@ -278,17 +292,24 @@ export async function refreshAndVerifyCatalog(curatedItems) {
 
   const liveRoles = await fetchLiveOpenOpportunities();
   const verifiedCurated = [];
+  const verifiedNow = new Date().toISOString();
 
   for (let i = 0; i < activeCurated.length; i += 6) {
     const batch = activeCurated.slice(i, i + 6);
     const verifiedBatch = await Promise.all(
       batch.map(async (item) => {
-        if (!item.sourceUrl) return item;
+        if (!item.sourceUrl) {
+          return enrichCatalogItemWithMetadata(item, verifiedNow);
+        }
         const verifiedUrl = await verifyLivePortalUrl(item.sourceUrl);
-        return {
-          ...item,
-          sourceUrl: verifiedUrl,
-        };
+        return enrichCatalogItemWithMetadata(
+          {
+            ...item,
+            sourceUrl: verifiedUrl,
+            lastVerifiedAt: verifiedNow,
+          },
+          verifiedNow
+        );
       })
     );
     verifiedCurated.push(...verifiedBatch);
@@ -300,7 +321,7 @@ export async function refreshAndVerifyCatalog(curatedItems) {
   for (const role of liveRoles) {
     if (!seenIds.has(role.opportunityId)) {
       seenIds.add(role.opportunityId);
-      combined.push(role);
+      combined.push(enrichCatalogItemWithMetadata(role, verifiedNow));
     }
   }
   for (const item of verifiedCurated) {

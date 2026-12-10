@@ -1,6 +1,16 @@
+import crypto from 'node:crypto';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
+import {
+  TRACK_RUBRICS,
+  inferDeadlineConfidence,
+  inferEligibilityRequirements,
+} from '../models/opportunityCatalog.js';
 
-const GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const PRIMARY_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const FAILOVER_GEMINI_MODEL = 'gemini-4-hydrogen';
+
+const scoreCache = new Map();
+const SCORE_CACHE_TTL_MS = 10 * 60 * 1000;
 
 function getGeminiClient() {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -42,12 +52,13 @@ export function toHumanAiError(error) {
     statusCode === 503 ||
     lower.includes('unavailable') ||
     lower.includes('high demand') ||
-    lower.includes('overloaded')
+    lower.includes('overloaded') ||
+    lower.includes('temporarily busy')
   ) {
-    return 'The AI service is temporarily busy due to high demand. Please wait a few seconds and try again.';
+    return 'All AI engines (Gemini 3.5 and backup Gemini 4 Hydrogen) are experiencing heavy traffic right now. Please wait a few seconds and try again.';
   }
   if (statusCode === 429 || lower.includes('resource_exhausted') || lower.includes('quota')) {
-    return 'The AI request limit was reached for now. Please wait a moment before trying again.';
+    return 'The AI request quota was reached for the moment. Please wait a brief moment and try again.';
   }
   if (
     statusCode === 403 ||
@@ -63,26 +74,83 @@ export function toHumanAiError(error) {
   return parsedMessage;
 }
 
-async function withRetry(operation, maxAttempts = 3) {
+function isTransientAiError(err) {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    msg.includes('503') ||
+    msg.includes('502') ||
+    msg.includes('504') ||
+    msg.includes('500') ||
+    msg.includes('429') ||
+    msg.includes('unavailable') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('rate limit') ||
+    msg.includes('timeout') ||
+    msg.includes('deadline exceeded') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('fetch failed')
+  );
+}
+
+function getThinkingConfigForModel(model, depth = 'minimal') {
+  if (model === 'gemini-4-hydrogen') {
+    return { thinkingLevel: ThinkingLevel.LOW };
+  }
+  return {
+    thinkingLevel: depth === 'low' ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+  };
+}
+
+async function generateContentWithFailover(
+  ai,
+  { contents, systemInstruction, responseSchema, depth = 'minimal', modelPreference }
+) {
+  const candidateModels =
+    modelPreference === FAILOVER_GEMINI_MODEL
+      ? [FAILOVER_GEMINI_MODEL, PRIMARY_GEMINI_MODEL]
+      : [PRIMARY_GEMINI_MODEL, FAILOVER_GEMINI_MODEL];
+
   let lastError;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    try {
-      return await operation();
-    } catch (err) {
-      lastError = err;
-      const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-      const isTransient =
-        msg.includes('503') ||
-        msg.includes('unavailable') ||
-        msg.includes('high demand') ||
-        msg.includes('timeout') ||
-        msg.includes('econnreset');
-      if (!isTransient || attempt === maxAttempts) {
-        break;
+
+  for (let mIdx = 0; mIdx < candidateModels.length; mIdx += 1) {
+    const model = candidateModels[mIdx];
+    const maxAttemptsForModel = 2;
+
+    for (let attempt = 1; attempt <= maxAttemptsForModel; attempt += 1) {
+      try {
+        const config = {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema,
+          thinkingConfig: getThinkingConfigForModel(model, depth),
+        };
+        const response = await ai.models.generateContent({
+          model,
+          contents,
+          config,
+        });
+        return response;
+      } catch (err) {
+        lastError = err;
+        const transient = isTransientAiError(err);
+        if (!transient) {
+          throw new Error(toHumanAiError(err));
+        }
+        const hasMoreAttemptsHere = attempt < maxAttemptsForModel;
+        const hasBackupModel = mIdx < candidateModels.length - 1;
+        if (!hasMoreAttemptsHere && !hasBackupModel) {
+          break;
+        }
+        const jitterMs = Math.floor(Math.random() * 300);
+        const delayMs = hasMoreAttemptsHere ? 900 * attempt + jitterMs : 350 + jitterMs;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
-      await new Promise((resolve) => setTimeout(resolve, attempt * 700));
     }
   }
+
   throw new Error(toHumanAiError(lastError));
 }
 
@@ -213,19 +281,13 @@ export async function parseResumeWithGemini(params) {
     contents = `${extractionInstruction}\n\nResume Content:\n${rawText.slice(0, 32000)}`;
   }
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents,
-      config: {
-        systemInstruction:
-          "You are a precise academic & technical resume parser for students applying to internships, Master's programs, and early-career engineering roles.",
-        responseMimeType: 'application/json',
-        responseSchema,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-      },
-    })
-  );
+  const response = await generateContentWithFailover(ai, {
+    contents,
+    systemInstruction:
+      "You are a precise academic & technical resume parser for students applying to internships, Master's programs, and early-career engineering roles.",
+    responseSchema,
+    depth: 'minimal',
+  });
 
   const rawJson = (response.text ?? '{}').trim();
   const parsed = JSON.parse(rawJson);
@@ -249,6 +311,42 @@ export async function parseResumeWithGemini(params) {
   };
 }
 
+function sanitizeRecommendationBand(rawBand, matchScore, eligibilityStatus) {
+  const s = String(rawBand || '').toLowerCase();
+  if (eligibilityStatus === 'Eligibility Gap' || s.includes('bridge') || s.includes('gap')) {
+    return 'Bridge Gaps First';
+  }
+  if (s.includes('strong') || s.includes('target')) {
+    return 'Strong Fit / Target';
+  }
+  if (s.includes('stretch') || s.includes('reach')) {
+    return 'Stretch / Reach';
+  }
+  if (matchScore >= 73 && eligibilityStatus !== 'Eligibility Gap') {
+    return 'Strong Fit / Target';
+  }
+  if (matchScore >= 55) {
+    return 'Stretch / Reach';
+  }
+  return 'Bridge Gaps First';
+}
+
+function sanitizeEligibilityStatus(rawStatus, hardScore) {
+  const s = String(rawStatus || '').toLowerCase();
+  if (s.includes('gap') || s.includes('missing') || s.includes('ineligible')) {
+    return 'Eligibility Gap';
+  }
+  if (s.includes('conditional') || s.includes('verify') || s.includes('partial')) {
+    return 'Conditional / Verify Cutoff';
+  }
+  if (s.includes('likely') || s.includes('eligible') || s.includes('met')) {
+    return 'Likely Eligible';
+  }
+  if (hardScore >= 75) return 'Likely Eligible';
+  if (hardScore >= 52) return 'Conditional / Verify Cutoff';
+  return 'Eligibility Gap';
+}
+
 async function scoreBatchWithGemini(ai, profile, opportunities) {
   const responseSchema = {
     type: Type.ARRAY,
@@ -259,12 +357,35 @@ async function scoreBatchWithGemini(ai, profile, opportunities) {
         matchScore: {
           type: Type.INTEGER,
           description:
-            'Calibrated integer compatibility score from 0 to 100 enforcing transitive QS/selectivity tier consistency.',
+            'Calibrated overall integer fit score from 0 to 100 balancing hard eligibility gates and soft stack/project alignment under the track rubric.',
+        },
+        hardEligibilityScore: {
+          type: Type.INTEGER,
+          description:
+            'Integer 0-100 measuring ONLY hard prerequisites: degree & graduation year, GPA/percentage cutoff, GATE/GRE/language tests, required coursework/ECTS, or work authorization.',
+        },
+        softAlignmentScore: {
+          type: Type.INTEGER,
+          description:
+            'Integer 0-100 measuring ONLY technical stack, projects, research depth, and domain execution alignment.',
+        },
+        eligibilityStatus: {
+          type: Type.STRING,
+          description: "Must be one of: 'Likely Eligible', 'Conditional / Verify Cutoff', or 'Eligibility Gap'.",
+        },
+        eligibilityNotes: {
+          type: Type.STRING,
+          description:
+            'Concise 1 sentence stating which hard prerequisites (degree/grad year, GPA cutoff, GATE/GRE/language, or work auth) look met vs need verification on the official portal.',
+        },
+        recommendationBand: {
+          type: Type.STRING,
+          description: "Must be one of: 'Strong Fit / Target', 'Stretch / Reach', or 'Bridge Gaps First'.",
         },
         matchExplanation: {
           type: Type.STRING,
           description:
-            'Concise 1-2 sentence rationale citing concrete profile strengths, selectivity tier fit, or prerequisite gaps.',
+            'Concise 1-2 sentence rationale citing why the score is what it is, the track rubric lens applied, and concrete gaps.',
         },
         matchedSkills: {
           type: Type.ARRAY,
@@ -275,7 +396,18 @@ async function scoreBatchWithGemini(ai, profile, opportunities) {
           items: { type: Type.STRING },
         },
       },
-      required: ['opportunityId', 'matchScore', 'matchExplanation', 'matchedSkills', 'missingSkills'],
+      required: [
+        'opportunityId',
+        'matchScore',
+        'hardEligibilityScore',
+        'softAlignmentScore',
+        'eligibilityStatus',
+        'eligibilityNotes',
+        'recommendationBand',
+        'matchExplanation',
+        'matchedSkills',
+        'missingSkills',
+      ],
     },
   };
 
@@ -296,54 +428,76 @@ async function scoreBatchWithGemini(ai, profile, opportunities) {
       organization: o.organization,
       location: o.location,
       category: o.category,
+      eligibilityRequirements: o.eligibilityRequirements || inferEligibilityRequirements(o),
       domainTags: o.domainTags,
       requiredSkills: o.requiredSkills,
       description: o.description,
     })),
   });
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: `Evaluate and score each opportunity against this student profile:\n${prompt}`,
-      config: {
-        systemInstruction:
-          'You are a strict, realistic international graduate admissions committee reviewer and staff engineering bar-raiser. ' +
-          'Apply a HARD, EVIDENCE-FIRST SCORING RUBRIC with ZERO score inflation: ' +
-          '- 83-94 (High-Probability Strong Fit): Candidate meets EVERY core skill/prerequisite AND shows verified proof (strong GPA, relevant research/publications, or direct production internships). Reserved for genuine strong matches, not generic keyword overlap. ' +
-          '- 70-82 (Competitive Target): Solid skill & project alignment, realistic interview/admit probability with 1-2 minor gaps. ' +
-          '- 55-69 (Reach / Stretch): Partial stack match OR ultra-selective Frontier/QS Top-20 target (<5% admit rate such as Stanford, CMU MSML, ETH Zurich, MIT, DeepMind, OpenAI, Anthropic, Jane Street, IISc Research) unless candidate proves elite differentiators (top-venue papers, 9.2+/10 or 3.85+/4.0 GPA, or top-tier internships). Good average resumes MUST score 48-68 on ultra-selective targets, NOT 80+. ' +
-          '- Below 55: Missing essential prerequisites, insufficient depth, or wrong specialization. ' +
-          '- Deduct points for listing a skill without project/internship/research evidence, and for missing hard prerequisites (e.g. CUDA/C++ for systems, GATE/research for IISc/IIT MTech, ECTS theory for German TU9). ' +
-          'Enforce STRICT TRANSITIVE TIER CALIBRATION: ' +
-          '1) If a candidate genuinely reaches >= 65 on a QS Top 20 / Frontier program (e.g. CMU MSML), then specialized QS Top 50-250 / German TU9 threshold-based programs in the same domain (e.g. TU Dresden MSc AI/ML, RWTH Aachen, Saarland, TU Delft) score higher (~12-18 points above their CMU reach score, e.g. 78-88), PROVIDED the candidate meets GPA/ECTS prerequisites. If they only score 45 at CMU, TU Dresden scores ~58-66, NOT 85+. ' +
-          '2) Similarly for companies: if candidate scores 62-70 for Stripe/Google/DeepMind, aligned Tier-1 Indian/global product companies & startups in the same stack score ~74-86 when experience proves readiness. ' +
-          'Never fabricate candidate credentials; reference only facts present in studentProfile.',
-        responseMimeType: 'application/json',
-        responseSchema,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-      },
-    })
-  );
+  const response = await generateContentWithFailover(ai, {
+    contents: `Evaluate and score each opportunity using its track-specific rubric (Master's vs Internship vs Job) and separate hard eligibility from soft skill alignment:\n${prompt}`,
+    systemInstruction:
+      'You are a strict, transparent international graduate admissions committee reviewer and staff engineering bar-raiser. ' +
+      'NEVER flatten Master’s admissions, Internships, and Full-Time Jobs into one generic score. Apply the EXACT TRACK RUBRIC per opportunity.category:\n' +
+      '1) MASTER’S ADMISSIONS RUBRIC (category = Master\'s): Weight HARD academic prerequisites heavily (relevant bachelor\'s degree, GPA/CGPA cutoff, theoretical CS/math ECTS credits, GATE CS/DA or GRE/IELTS/TOEFL readiness, research/LOR/SOP quality, and intake cycle). If GPA or exam status is missing/unconfirmed, set eligibilityStatus to Conditional / Verify Cutoff and cap hardEligibilityScore accordingly.\n' +
+      '2) INTERNSHIP EXECUTION RUBRIC (category = Internship): Weight active enrollment & graduation-year window (pre-final/final year), hands-on project proof, coding/DSA, and immediate stack execution. Academic research internships (IIT/IISc/IIIT) also weigh CGPA and research coursework.\n' +
+      '3) FULL-TIME HIRING RUBRIC (category = Job): Weight degree completion/graduation date & work authorization in target country, production engineering/system design impact, DSA/architecture depth, and core production stack.\n\n' +
+      'SEPARATE hardEligibilityScore (0-100: degree, grad year, GPA cutoff, tests, work auth) from softAlignmentScore (0-100: stack, projects, domain). ' +
+      'Apply ZERO score inflation and frame recommendations intentionally across recommendationBand:\n' +
+      '- Strong Fit / Target (typically 73-94 matchScore, Likely Eligible): Meets hard prerequisites + strong verified execution.\n' +
+      '- Stretch / Reach (typically 55-72 matchScore OR ultra-selective <5% Frontier/QS Top-20 like CMU, Stanford, ETH, DeepMind, OpenAI, Anthropic, Stripe, IISc unless elite differentiators exist): Worth an intentional reach application without pretending odds are guaranteed.\n' +
+      '- Bridge Gaps First (below 55 OR Eligibility Gap): Missing hard gate or multiple core skills — highlight concrete gaps to close first rather than encouraging spray-and-pray.\n' +
+      'Always explain WHY the score is what it is in matchExplanation and note what must be verified in eligibilityNotes.',
+    responseSchema,
+    depth: 'minimal',
+  });
 
   const rawJson = (response.text ?? '[]').trim();
   const parsed = JSON.parse(rawJson);
   const byId = new Map(parsed.map((item) => [item.opportunityId, item]));
 
   return opportunities.map((opp) => {
+    const rubric = TRACK_RUBRICS[opp.category] || TRACK_RUBRICS.Job;
     const hit = byId.get(opp.opportunityId);
     if (!hit) {
       return {
         opportunityId: opp.opportunityId,
         matchScore: 55,
-        matchExplanation: `Aligned with ${opp.domainTags.slice(0, 2).join(' & ')} prerequisites.`,
+        hardEligibilityScore: 60,
+        softAlignmentScore: 55,
+        eligibilityStatus: 'Conditional / Verify Cutoff',
+        eligibilityNotes: inferEligibilityRequirements(opp),
+        recommendationBand: 'Stretch / Reach',
+        trackRubricLabel: rubric.label,
+        matchExplanation: `Evaluated via ${rubric.label}. Aligned with ${opp.domainTags.slice(0, 2).join(' & ')}; verify prerequisites on official portal.`,
         matchedSkills: [],
         missingSkills: opp.requiredSkills.slice(0, 4),
       };
     }
+    const matchScore = Math.max(0, Math.min(100, Math.round(Number(hit.matchScore) || 0)));
+    const hardEligibilityScore = Math.max(
+      0,
+      Math.min(100, Math.round(Number(hit.hardEligibilityScore) || matchScore))
+    );
+    const softAlignmentScore = Math.max(
+      0,
+      Math.min(100, Math.round(Number(hit.softAlignmentScore) || matchScore))
+    );
+    const eligibilityStatus = sanitizeEligibilityStatus(hit.eligibilityStatus, hardEligibilityScore);
     return {
       opportunityId: opp.opportunityId,
-      matchScore: Math.max(0, Math.min(100, Math.round(Number(hit.matchScore) || 0))),
+      matchScore,
+      hardEligibilityScore,
+      softAlignmentScore,
+      eligibilityStatus,
+      eligibilityNotes: String(hit.eligibilityNotes ?? inferEligibilityRequirements(opp)).slice(0, 320),
+      recommendationBand: sanitizeRecommendationBand(
+        hit.recommendationBand,
+        matchScore,
+        eligibilityStatus
+      ),
+      trackRubricLabel: rubric.label,
       matchExplanation: String(hit.matchExplanation ?? '').slice(0, 1000),
       matchedSkills: Array.isArray(hit.matchedSkills)
         ? hit.matchedSkills.map((s) => String(s).slice(0, 80)).slice(0, 20)
@@ -355,20 +509,86 @@ async function scoreBatchWithGemini(ai, profile, opportunities) {
   });
 }
 
+function getProfileFingerprint(profile) {
+  return crypto
+    .createHash('sha1')
+    .update(
+      JSON.stringify({
+        degreeYear: profile.degreeYear || '',
+        university: profile.university || '',
+        gpa: profile.gpa || '',
+        academicHighlights: profile.academicHighlights || [],
+        domains: profile.domains || [],
+        skills: profile.skills || [],
+        resumeSummary: profile.resumeSummary || '',
+      })
+    )
+    .digest('hex');
+}
+
 export async function scoreOpportunitiesWithGemini(profile, opportunities) {
   if (opportunities.length === 0) return [];
   const ai = getGeminiClient();
 
-  const CHUNK_SIZE = 15;
-  const chunks = [];
-  for (let i = 0; i < opportunities.length; i += CHUNK_SIZE) {
-    chunks.push(opportunities.slice(i, i + CHUNK_SIZE));
+  const fingerprint = getProfileFingerprint(profile);
+  const now = Date.now();
+  const cachedById = new Map();
+  const uncachedOpps = [];
+
+  for (const opp of opportunities) {
+    const cacheKey = `${fingerprint}::v2::${opp.opportunityId}`;
+    const entry = scoreCache.get(cacheKey);
+    if (entry && now - entry.cachedAt < SCORE_CACHE_TTL_MS) {
+      cachedById.set(opp.opportunityId, entry.value);
+    } else {
+      uncachedOpps.push(opp);
+    }
   }
 
-  const chunkResults = await Promise.all(
-    chunks.map((chunk) => scoreBatchWithGemini(ai, profile, chunk))
-  );
-  return chunkResults.flat();
+  if (uncachedOpps.length > 0) {
+    const CHUNK_SIZE = 35;
+    const chunks = [];
+    for (let i = 0; i < uncachedOpps.length; i += CHUNK_SIZE) {
+      chunks.push(uncachedOpps.slice(i, i + CHUNK_SIZE));
+    }
+
+    for (let i = 0; i < chunks.length; i += 1) {
+      if (i > 0) {
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      const chunkResults = await scoreBatchWithGemini(ai, profile, chunks[i]);
+      for (const scored of chunkResults) {
+        cachedById.set(scored.opportunityId, scored);
+        scoreCache.set(`${fingerprint}::v2::${scored.opportunityId}`, {
+          cachedAt: Date.now(),
+          value: scored,
+        });
+      }
+    }
+
+    if (scoreCache.size > 1500) {
+      scoreCache.clear();
+    }
+  }
+
+  return opportunities.map((opp) => {
+    const rubric = TRACK_RUBRICS[opp.category] || TRACK_RUBRICS.Job;
+    return (
+      cachedById.get(opp.opportunityId) || {
+        opportunityId: opp.opportunityId,
+        matchScore: 55,
+        hardEligibilityScore: 60,
+        softAlignmentScore: 55,
+        eligibilityStatus: 'Conditional / Verify Cutoff',
+        eligibilityNotes: inferEligibilityRequirements(opp),
+        recommendationBand: 'Stretch / Reach',
+        trackRubricLabel: rubric.label,
+        matchExplanation: `Evaluated via ${rubric.label}. Aligned with ${opp.domainTags.slice(0, 2).join(' & ')} prerequisites.`,
+        matchedSkills: [],
+        missingSkills: opp.requiredSkills.slice(0, 4),
+      }
+    );
+  });
 }
 
 export async function runFitCheckWithGemini(params) {
@@ -382,12 +602,30 @@ export async function runFitCheckWithGemini(params) {
     institutionContext,
   } = params;
 
+  const rubric = TRACK_RUBRICS[targetType] || TRACK_RUBRICS["Master's"];
+
   const responseSchema = {
     type: Type.OBJECT,
     properties: {
       fitScore: {
         type: Type.INTEGER,
         description: 'Structured fit score from 0 to 100 calibrated against global admissions/hiring selectivity.',
+      },
+      hardEligibilityScore: {
+        type: Type.INTEGER,
+        description: '0-100 score solely for hard eligibility gates (degree, grad year, GPA cutoff, GATE/GRE/language tests, prerequisite ECTS, or work auth).',
+      },
+      softAlignmentScore: {
+        type: Type.INTEGER,
+        description: '0-100 score solely for soft skill, stack, project, research, and domain alignment.',
+      },
+      recommendationBand: {
+        type: Type.STRING,
+        description: "Must be one of: 'Strong Fit / Target', 'Stretch / Reach', or 'Bridge Gaps First'.",
+      },
+      trackRubricUsed: {
+        type: Type.STRING,
+        description: 'Short label + criterion weights applied for this track (Master’s vs Internship vs Job).',
       },
       verdict: {
         type: Type.STRING,
@@ -396,7 +634,32 @@ export async function runFitCheckWithGemini(params) {
       summary: {
         type: Type.STRING,
         description:
-          '2-3 sentence candid fit assessment referencing the candidate background, target selectivity tier, and transitive standing.',
+          '2-3 sentence candid fit assessment referencing the candidate background, hard eligibility status, target selectivity tier, and why the score is what it is.',
+      },
+      eligibilityChecks: {
+        type: Type.ARRAY,
+        description: '5 to 7 explicit gate & alignment criteria evaluated under the track rubric.',
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            criterion: { type: Type.STRING },
+            category: {
+              type: Type.STRING,
+              description: "Must be 'Hard Eligibility' or 'Soft Alignment'.",
+            },
+            status: {
+              type: Type.STRING,
+              description: "Must be one of: 'Met', 'Partial', 'Missing', or 'Verify on Portal'.",
+            },
+            detail: { type: Type.STRING },
+          },
+          required: ['criterion', 'category', 'status', 'detail'],
+        },
+      },
+      freshnessAdvisory: {
+        type: Type.STRING,
+        description:
+          '1-2 sentences clarifying admissions/hiring cycle volatility (confirmed vs rolling cutoffs) and what the student must confirm on the official portal.',
       },
       strengths: {
         type: Type.ARRAY,
@@ -434,12 +697,28 @@ export async function runFitCheckWithGemini(params) {
         },
       },
     },
-    required: ['fitScore', 'verdict', 'summary', 'strengths', 'gaps', 'actionPlan', 'peerEquivalents'],
+    required: [
+      'fitScore',
+      'hardEligibilityScore',
+      'softAlignmentScore',
+      'recommendationBand',
+      'trackRubricUsed',
+      'verdict',
+      'summary',
+      'eligibilityChecks',
+      'freshnessAdvisory',
+      'strengths',
+      'gaps',
+      'actionPlan',
+      'peerEquivalents',
+    ],
   };
 
   const payload = JSON.stringify({
+    currentDate: new Date().toISOString().slice(0, 10),
     targetName,
     targetType,
+    appliedTrackRubric: rubric,
     preferredLocation: preferredLocation || 'Global',
     verifiedOrganizationFromGlobalDb: institutionContext
       ? {
@@ -465,34 +744,74 @@ export async function runFitCheckWithGemini(params) {
     },
   });
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: `Perform a structured University / Company Fit & Eligibility Check for:\n${payload}`,
-      config: {
-        systemInstruction:
-          'You are a rigorous, candid international & Indian graduate admissions reviewer and staff engineering bar-raiser. ' +
-          'Use a HARD, UNINFLATED SCORING MODEL: ' +
-          '- 83-94 (Strong Match / High-Probability): Candidate satisfies ALL hard prerequisites AND demonstrates verified depth (GPA cutoff, GATE/research output or production scale internships). ' +
-          '- 70-82 (Competitive Target): Realistic shot; solid skills and projects with 1-3 concrete gaps to close before applying. ' +
-          '- 55-69 (Reach Program / Stretch Role): Significant bar gap OR ultra-selective <5% tier (CMU, Stanford, ETH, DeepMind, Jane Street, OpenAI, Stripe, IISc/IIT Bombay CS) without extraordinary differentiators (top-tier publications, top-percentile GPA, flagship internships). Do NOT inflate frontier targets above 69 unless the profile truly warrants it. ' +
-          '- Below 55 (Bridge Gaps First): Missing core prerequisites, insufficient depth, or mismatched track. ' +
-          'For COMPANIES (when entityType is company or targetType is Job/Internship at a company): scrutinize algorithmic/DSA depth, distributed systems/ML production proof, scale impact, and stack match; recommend realistic transitive peer companies in peerEquivalents strictly calibrated to the candidate’s true level. ' +
-          'For UNIVERSITIES (Master’s / Academic Fellowships): scrutinize GPA, theoretical CS/math ECTS credits, GATE/GRE standing, and research quality; recommend realistic transitive peer universities (e.g. CMU reach at 66 -> TU Dresden/RWTH Aachen high-probability at 80-86; India IIT reach -> NITs/IIITs) within preferredLocation.',
-        responseMimeType: 'application/json',
-        responseSchema,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    })
-  );
+  const response = await generateContentWithFailover(ai, {
+    contents: `Perform a structured, rubric-transparent University / Company Fit & Eligibility Check for:\n${payload}`,
+    systemInstruction:
+      'You are a rigorous, candid international & Indian graduate admissions reviewer and staff engineering bar-raiser. ' +
+      'STRICTLY APPLY ONE OF THREE DISTINCT TRACK EVALUATION MODELS based on targetType:\n' +
+      '- MASTER\'S (Master\'s Admission): Prioritize academic background, bachelor\'s degree relevance, CGPA/percentage cutoffs, theoretical CS/math ECTS credits, GATE CS/DA or GRE/IELTS/TOEFL requirements, LORs/SOPs, and intake windows. Hard eligibility weighs ~50%.\n' +
+      '- INTERNSHIP: Prioritize active student enrollment, graduation-year cohort timing (summer/6-month availability), hands-on stack & project execution proof, coding/DSA, and (for academic fellowships) CGPA/faculty fit. Hard eligibility weighs ~40%.\n' +
+      '- JOB (Full-Time): Prioritize degree completion timing, work authorization/visa feasibility in target country, years of experience, production system/architecture impact, DSA depth, and production tech stack. Hard eligibility weighs ~45%.\n\n' +
+      'SEPARATE hardEligibilityScore (degree, grad year, GPA cutoff, GATE/GRE/language, work auth) from softAlignmentScore (stack, projects, domain). ' +
+      'Return 5-7 explicit rows in eligibilityChecks covering BOTH Hard Eligibility items and Soft Alignment items, using status = Verify on Portal whenever cutoffs/visas/intake rules are unconfirmed in the resume. ' +
+      'Use an UNINFLATED SCORING MODEL and classify recommendationBand intentionally: Strong Fit / Target (73-94 + hard gates met), Stretch / Reach (55-72 or ultra-selective <5% tier), or Bridge Gaps First (<55 or missing hard gate). ' +
+      'In freshnessAdvisory, remind the student clearly that admissions windows, rolling cutoffs, and job requisitions shift and must be verified on the official portal before submitting.',
+    responseSchema,
+    depth: 'low',
+  });
 
   const rawJson = (response.text ?? '{}').trim();
   const parsed = JSON.parse(rawJson);
 
+  const fitScore = Math.max(0, Math.min(100, Math.round(Number(parsed.fitScore) || 50)));
+  const hardEligibilityScore = Math.max(
+    0,
+    Math.min(100, Math.round(Number(parsed.hardEligibilityScore) || fitScore))
+  );
+  const softAlignmentScore = Math.max(
+    0,
+    Math.min(100, Math.round(Number(parsed.softAlignmentScore) || fitScore))
+  );
+
+  const rawChecks = Array.isArray(parsed.eligibilityChecks) ? parsed.eligibilityChecks.slice(0, 8) : [];
+  const eligibilityChecks = rawChecks.map((item) => {
+    const rawStatus = String(item.status || '');
+    const status =
+      rawStatus === 'Met' || rawStatus === 'Partial' || rawStatus === 'Missing' || rawStatus === 'Verify on Portal'
+        ? rawStatus
+        : 'Verify on Portal';
+    const category =
+      item.category === 'Soft Alignment' ? 'Soft Alignment' : 'Hard Eligibility';
+    return {
+      criterion: String(item.criterion ?? 'Requirement').slice(0, 120),
+      category,
+      status,
+      detail: String(item.detail ?? '').slice(0, 260),
+    };
+  });
+
+  const hasEligibilityGap = eligibilityChecks.some(
+    (c) => c.category === 'Hard Eligibility' && c.status === 'Missing'
+  );
+
   return {
-    fitScore: Math.max(0, Math.min(100, Math.round(Number(parsed.fitScore) || 50))),
+    fitScore,
+    hardEligibilityScore,
+    softAlignmentScore,
+    recommendationBand: sanitizeRecommendationBand(
+      parsed.recommendationBand,
+      fitScore,
+      hasEligibilityGap ? 'Eligibility Gap' : 'Likely Eligible'
+    ),
+    trackRubricUsed: String(parsed.trackRubricUsed || `${rubric.label} — ${rubric.focus}`).slice(0, 240),
     verdict: String(parsed.verdict ?? 'Competitive Target').slice(0, 80),
     summary: String(parsed.summary ?? '').slice(0, 1200),
+    eligibilityChecks,
+    freshnessAdvisory: String(
+      parsed.freshnessAdvisory ||
+        'Admissions dates, GPA cutoffs, and hiring requisitions shift frequently. Use this assessment as a decision aid and confirm exact prerequisites on the official portal before applying.'
+    ).slice(0, 420),
+    checkedAt: new Date().toISOString(),
     strengths: Array.isArray(parsed.strengths)
       ? parsed.strengths.map((s) => String(s).slice(0, 300)).slice(0, 10)
       : [],
@@ -654,26 +973,20 @@ export async function generateComprehensiveOverviewWithGemini(params) {
     customFocusNote: customFocusNote ?? '',
   });
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: `Generate a comprehensive multi-tier Master's, Jobs, Internships, and Edge-Case strategic overview strictly matching the student's selected countries/locations and host types:\n${prompt}`,
-      config: {
-        systemInstruction:
-          'You are an expert, unsparing global & Indian university admissions strategist and bar-raising career architect. ' +
-          'Apply a HARD, EVIDENCE-BASED SCORING SCALE across tiers (NO inflation: Reach Top-20/Frontier typically 50-68 unless exceptional proof; Target Tier-1 typically 66-79; High-Probability Value/TU9/NITs/Product growth teams typically 75-89 when prerequisites hold). ' +
-          'STRICTLY RESPECT locationPreferences for each track: ' +
-          '- Return mastersCases ONLY from locationPreferences.mastersLocations. If India is selected, cover Indian tiers (Reach: IISc Bengaluru, IIT Bombay, IIT Madras, IIT Delhi; Target: IIT Kanpur, IIT Kharagpur, IIIT Hyderabad, IIT Hyderabad; High-Probability: NIT Trichy, NIT Surathkal, NIT Warangal, BITS Pilani, DTU) with GATE CS/DA, PGEE, and CCMT notes. If Germany/US/UK/etc. are selected, cover TU Dresden, TUM, RWTH Aachen, CMU, Stanford, ETH, etc. ' +
-          '- Return jobAndInternshipCases ONLY from locationPreferences.internshipLocations (for Internships) and locationPreferences.jobLocations (for Jobs). ' +
-          '- For Internships, strictly honor locationPreferences.internshipHostTypes! When India + IITs/NITs/Colleges AND Companies are requested, include BOTH corporate internships (e.g. Google India, Microsoft IDC/MSR India, NVIDIA India, Flipkart, Razorpay, Amazon India, Sarvam AI) AND academic research internships (e.g. IIT Madras SFP, IIT Kanpur SURGE, IIT Bombay, IIT Delhi, IISc Bengaluru, IIIT Hyderabad CVIT/LTRC, NIT Trichy, NIT Surathkal, top regional colleges). ' +
-          '- Enforce strict TRANSITIVE CALIBRATION across Reach -> Target -> High-Probability tiers and include concrete edgeCaseAdvisories. ' +
-          '- For portalUrl, only provide stable official root/admissions/careers HTTPS URLs (never guess deep sub-paths that 404 or redirect to login). Note clearly in intakeOrTimeline against currentDate whether applications are open now or Upcoming.',
-        responseMimeType: 'application/json',
-        responseSchema,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    })
-  );
+  const response = await generateContentWithFailover(ai, {
+    contents: `Generate a comprehensive multi-tier Master's, Jobs, Internships, and Edge-Case strategic overview strictly matching the student's selected countries/locations and host types:\n${prompt}`,
+    systemInstruction:
+      'You are an expert, unsparing global & Indian university admissions strategist and bar-raising career architect. ' +
+      'Apply a HARD, EVIDENCE-BASED SCORING SCALE across tiers (NO inflation: Reach Top-20/Frontier typically 50-68 unless exceptional proof; Target Tier-1 typically 66-79; High-Probability Value/TU9/NITs/Product growth teams typically 75-89 when prerequisites hold). ' +
+      'STRICTLY RESPECT locationPreferences for each track: ' +
+      '- Return mastersCases ONLY from locationPreferences.mastersLocations. If India is selected, cover Indian tiers (Reach: IISc Bengaluru, IIT Bombay, IIT Madras, IIT Delhi; Target: IIT Kanpur, IIT Kharagpur, IIIT Hyderabad, IIT Hyderabad; High-Probability: NIT Trichy, NIT Surathkal, NIT Warangal, BITS Pilani, DTU) with GATE CS/DA, PGEE, and CCMT notes. If Germany/US/UK/etc. are selected, cover TU Dresden, TUM, RWTH Aachen, CMU, Stanford, ETH, etc. ' +
+      '- Return jobAndInternshipCases ONLY from locationPreferences.internshipLocations (for Internships) and locationPreferences.jobLocations (for Jobs). ' +
+      '- For Internships, strictly honor locationPreferences.internshipHostTypes! When India + IITs/NITs/Colleges AND Companies are requested, include BOTH corporate internships (e.g. Google India, Microsoft IDC/MSR India, NVIDIA India, Flipkart, Razorpay, Amazon India, Sarvam AI) AND academic research internships (e.g. IIT Madras SFP, IIT Kanpur SURGE, IIT Bombay, IIT Delhi, IISc Bengaluru, IIIT Hyderabad CVIT/LTRC, NIT Trichy, NIT Surathkal, top regional colleges). ' +
+      '- Enforce strict TRANSITIVE CALIBRATION across Reach -> Target -> High-Probability tiers and include concrete edgeCaseAdvisories. ' +
+      '- For portalUrl, only provide stable official root/admissions/careers HTTPS URLs (never guess deep sub-paths that 404 or redirect to login). Note clearly in intakeOrTimeline against currentDate whether applications are open now or Upcoming.',
+    responseSchema,
+    depth: 'low',
+  });
 
   const rawJson = (response.text ?? '{}').trim();
   const parsed = JSON.parse(rawJson);
@@ -752,6 +1065,17 @@ export async function discoverCustomOpportunityWithGemini(params) {
       windowStatus: { type: Type.STRING, description: 'One of: Open, Closing Soon, Rolling, Upcoming' },
       sourceUrl: { type: Type.STRING, description: 'Official HTTPS portal URL for the program or company careers.' },
       matchScore: { type: Type.INTEGER },
+      hardEligibilityScore: { type: Type.INTEGER },
+      softAlignmentScore: { type: Type.INTEGER },
+      eligibilityStatus: {
+        type: Type.STRING,
+        description: "One of: 'Likely Eligible', 'Conditional / Verify Cutoff', or 'Eligibility Gap'",
+      },
+      eligibilityNotes: { type: Type.STRING },
+      recommendationBand: {
+        type: Type.STRING,
+        description: "One of: 'Strong Fit / Target', 'Stretch / Reach', or 'Bridge Gaps First'",
+      },
       matchExplanation: { type: Type.STRING },
       matchedSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
       missingSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
@@ -767,6 +1091,11 @@ export async function discoverCustomOpportunityWithGemini(params) {
       'windowStatus',
       'sourceUrl',
       'matchScore',
+      'hardEligibilityScore',
+      'softAlignmentScore',
+      'eligibilityStatus',
+      'eligibilityNotes',
+      'recommendationBand',
       'matchExplanation',
       'matchedSkills',
       'missingSkills',
@@ -781,19 +1110,13 @@ export async function discoverCustomOpportunityWithGemini(params) {
     studentProfile: profile,
   });
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: `Resolve this requested university, IIT/NIT/college program, internship, or company role into a structured opportunity and score it against the student's profile:\n${payload}`,
-      config: {
-        systemInstruction:
-          'You resolve any real university program (Indian IITs/NITs/IIITs/IISc, German TU9 like TU Dresden/TUM, US/UK/global) or company role into structured opportunity metadata and evaluate fit using a HARD, EVIDENCE-FIRST SCORING RUBRIC (83+ only with complete prerequisite & proof match; 70-82 solid target; 55-69 competitive reach or missing depth; <55 major gaps). Never inflate scores for ultra-selective programs/companies without concrete proof in the profile. Respect preferredLocation when the query is general. Compare intake/deadline strictly against currentDate: set windowStatus to Upcoming if applications are not open yet on currentDate, or Rolling/Open/Closing Soon if open now. Only provide a stable official root/admissions/careers HTTPS URL if known, otherwise leave sourceUrl empty (never invent deep program URLs).',
-        responseMimeType: 'application/json',
-        responseSchema,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-      },
-    })
-  );
+  const response = await generateContentWithFailover(ai, {
+    contents: `Resolve this requested university, IIT/NIT/college program, internship, or company role into a structured opportunity and score it using track-specific criteria (hard eligibility vs soft alignment):\n${payload}`,
+    systemInstruction:
+      'You resolve any real university program (Indian IITs/NITs/IIITs/IISc, German TU9 like TU Dresden/TUM, US/UK/global) or company role into structured opportunity metadata and evaluate fit using the track-specific rubric (Master\'s = degree/GPA/ECTS/GATE/GRE/intake; Internship = enrollment/cohort timing/projects/stack; Job = graduation/work auth/production scale/stack). Separate hardEligibilityScore from softAlignmentScore, label recommendationBand honestly (Strong Fit / Target, Stretch / Reach, or Bridge Gaps First), and compare intake/deadline strictly against currentDate (Upcoming vs Open/Closing Soon/Rolling). Only provide a stable official root/admissions/careers HTTPS URL if known.',
+    responseSchema,
+    depth: 'minimal',
+  });
 
   const rawJson = (response.text ?? '{}').trim();
   const parsed = JSON.parse(rawJson);
@@ -809,6 +1132,7 @@ export async function discoverCustomOpportunityWithGemini(params) {
     rawCat === 'Internship' || rawCat === 'Job' || rawCat === "Master's"
       ? rawCat
       : preferredCategory ?? "Master's";
+  const rubric = TRACK_RUBRICS[category] || TRACK_RUBRICS.Job;
 
   const rawWin = String(parsed.windowStatus ?? 'Open');
   const windowStatus =
@@ -816,6 +1140,20 @@ export async function discoverCustomOpportunityWithGemini(params) {
 
   const rawUrl = String(parsed.sourceUrl ?? '');
   const sourceUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl.slice(0, 500) : '';
+
+  const matchScore = Math.max(0, Math.min(100, Math.round(Number(parsed.matchScore) || 70)));
+  const hardEligibilityScore = Math.max(
+    0,
+    Math.min(100, Math.round(Number(parsed.hardEligibilityScore) || matchScore))
+  );
+  const softAlignmentScore = Math.max(
+    0,
+    Math.min(100, Math.round(Number(parsed.softAlignmentScore) || matchScore))
+  );
+  const eligibilityStatus = sanitizeEligibilityStatus(parsed.eligibilityStatus, hardEligibilityScore);
+
+  const deadlineDate = String(parsed.deadlineDate ?? 'Rolling').slice(0, 40);
+  const nowIso = new Date().toISOString();
 
   return {
     opportunityId: `custom-${slug || 'opp'}-${Date.now().toString(36)}`,
@@ -829,10 +1167,25 @@ export async function discoverCustomOpportunityWithGemini(params) {
     requiredSkills: Array.isArray(parsed.requiredSkills)
       ? parsed.requiredSkills.map((s) => String(s).slice(0, 80)).slice(0, 20)
       : [],
-    deadlineDate: String(parsed.deadlineDate ?? 'Rolling').slice(0, 40),
+    deadlineDate,
     windowStatus,
+    deadlineConfidence: inferDeadlineConfidence({ deadlineDate, windowStatus }),
+    lastVerifiedAt: nowIso,
+    trackRubricLabel: rubric.label,
     sourceUrl,
-    matchScore: Math.max(0, Math.min(100, Math.round(Number(parsed.matchScore) || 70))),
+    matchScore,
+    hardEligibilityScore,
+    softAlignmentScore,
+    eligibilityStatus,
+    eligibilityNotes: String(
+      parsed.eligibilityNotes ||
+        inferEligibilityRequirements({ category, title: parsed.title, organization: parsed.organization })
+    ).slice(0, 320),
+    recommendationBand: sanitizeRecommendationBand(
+      parsed.recommendationBand,
+      matchScore,
+      eligibilityStatus
+    ),
     matchExplanation: String(parsed.matchExplanation ?? '').slice(0, 1000),
     matchedSkills: Array.isArray(parsed.matchedSkills)
       ? parsed.matchedSkills.map((s) => String(s).slice(0, 80)).slice(0, 20)

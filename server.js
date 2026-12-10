@@ -5,7 +5,14 @@ import path from 'node:path';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import { runFitCheck } from './server/controllers/fitCheckController.js';
-import { dispatchEmail } from './server/controllers/notificationController.js';
+import {
+  deleteDigestSchedule,
+  dispatchEmail,
+  getDigestSchedule,
+  runMorningDigestNow,
+  saveDigestSchedule,
+  triggerDailyDigestCron,
+} from './server/controllers/notificationController.js';
 import { generateOverview } from './server/controllers/overviewController.js';
 import {
   checkNowAndScore,
@@ -17,6 +24,7 @@ import {
 } from './server/controllers/radarController.js';
 import { parseResume } from './server/controllers/resumeController.js';
 import { radarCrawlWorker } from './server/jobs/crawlWorker.js';
+import { dailyDigestWorker } from './server/jobs/digestCronWorker.js';
 
 const PORT = 3000;
 
@@ -69,6 +77,7 @@ async function startServer() {
   app.use(express.json({ limit: '2mb' }));
 
   radarCrawlWorker.start();
+  dailyDigestWorker.start();
 
   // Health & Live Radar Routes
   app.get('/api/health', getHealth);
@@ -84,9 +93,14 @@ async function startServer() {
   app.post('/api/fit-check', runFitCheck);
   app.post('/api/overview/generate', generateOverview);
 
-  // Background Jobs & Notifications Routes
+  // Background Jobs, Daily 06:00 AM Digest Beat & Notifications Routes
   app.post('/api/notifications/dispatch-email', dispatchEmail);
+  app.get('/api/notifications/digest-schedule', getDigestSchedule);
+  app.post('/api/notifications/digest-schedule', saveDigestSchedule);
+  app.delete('/api/notifications/digest-schedule', deleteDigestSchedule);
+  app.post('/api/notifications/run-digest-now', runMorningDigestNow);
   app.post('/api/workers/scheduled-crawl', triggerScheduledCrawl);
+  app.post('/api/workers/daily-digest', triggerDailyDigestCron);
 
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'Requested API endpoint was not found.' });

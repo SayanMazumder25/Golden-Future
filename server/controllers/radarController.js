@@ -86,9 +86,18 @@ export async function checkNowAndScore(req, res) {
 
     const matchedOpportunities = targetOpportunities.map((opp) => {
       const score = scoreMap.get(opp.opportunityId);
+      const matchScore = score?.matchScore ?? 60;
+      const hardEligibilityScore = score?.hardEligibilityScore ?? matchScore;
+      const softAlignmentScore = score?.softAlignmentScore ?? matchScore;
       return {
         ...opp,
-        matchScore: score?.matchScore ?? 60,
+        matchScore,
+        hardEligibilityScore,
+        softAlignmentScore,
+        eligibilityStatus: score?.eligibilityStatus ?? 'Conditional / Verify Cutoff',
+        eligibilityNotes: score?.eligibilityNotes ?? opp.eligibilityRequirements ?? '',
+        recommendationBand: score?.recommendationBand ?? 'Stretch / Reach',
+        trackRubricLabel: score?.trackRubricLabel ?? opp.trackRubricLabel,
         matchExplanation:
           score?.matchExplanation ??
           `Matched against your ${opp.category} track and technical stack.`,

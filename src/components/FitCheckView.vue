@@ -12,7 +12,7 @@ import {
 } from 'lucide-vue-next';
 import { formatReadableError } from '../lib/firebase.js';
 import { apiRequest } from '../utils/apiClient.js';
-import { hasStudentProfileData } from '../utils/matching.js';
+import { hasStudentProfileData, TRACK_RUBRICS } from '../utils/matching.js';
 
 const PRESET_TARGETS = [
   { label: 'IIT Madras — Summer Research Fellowship (AI & Systems)', type: 'Internship', region: 'India' },
@@ -72,6 +72,34 @@ const dbStats = ref({
 });
 
 const profileReady = computed(() => hasStudentProfileData(props.profile));
+const selectedTrackRubric = computed(
+  () => TRACK_RUBRICS[targetType.value] || TRACK_RUBRICS["Master's"]
+);
+
+function getEligibilityStatusClass(status) {
+  if (status === 'Met') return 'text-emerald-700';
+  if (status === 'Missing') return 'text-rose-700';
+  if (status === 'Partial') return 'text-indigo-700';
+  return 'text-amber-700';
+}
+
+function getBandClass(band) {
+  if (band === 'Strong Fit / Target') return 'text-emerald-700';
+  if (band === 'Stretch / Reach') return 'text-indigo-700';
+  return 'text-amber-700';
+}
+
+function formatCheckedAt(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
 
 watch(
   () => props.prefillTarget,
@@ -202,20 +230,28 @@ async function executeFitCheck(nameToAnalyze, typeToAnalyze) {
       }),
     });
 
-    const { peerEquivalents: peers, ...rawCore } = data.report;
-    const coreReport = {
-      ...rawCore,
-      targetName: rawCore.targetName || nameToAnalyze.trim(),
-      targetType: rawCore.targetType || typeToAnalyze,
-    };
+    const { peerEquivalents: peers, ...rawReport } = data.report;
     const fullReport = {
       studentId: props.profile.uid,
-      ...coreReport,
+      ...rawReport,
+      targetName: rawReport.targetName || nameToAnalyze.trim(),
+      targetType: rawReport.targetType || typeToAnalyze,
     };
     activeReport.value = fullReport;
     peerEquivalents.value = Array.isArray(peers) ? peers : [];
+
+    const firestoreSafeReport = {
+      targetName: fullReport.targetName,
+      targetType: fullReport.targetType,
+      fitScore: fullReport.fitScore,
+      verdict: fullReport.verdict,
+      summary: fullReport.summary,
+      strengths: fullReport.strengths || [],
+      gaps: fullReport.gaps || [],
+      actionPlan: fullReport.actionPlan || [],
+    };
     try {
-      await props.onSaveFitCheck(coreReport);
+      await props.onSaveFitCheck(firestoreSafeReport, fullReport);
     } catch (saveErr) {
       error.value = `Your assessment finished, but saving to history hit an issue: ${formatReadableError(saveErr)}`;
     }
@@ -444,6 +480,11 @@ async function executeFitCheck(nameToAnalyze, typeToAnalyze) {
         </div>
       </div>
 
+      <div class="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 break-words">
+        <span class="font-semibold text-slate-800">{{ selectedTrackRubric.label }}:</span>
+        {{ selectedTrackRubric.focus }}
+      </div>
+
       <div>
         <label class="block text-sm font-medium text-slate-800 mb-1.5">
           Optional Program Prerequisites or Role Description Notes
@@ -491,36 +532,122 @@ async function executeFitCheck(nameToAnalyze, typeToAnalyze) {
       v-if="activeReport"
       class="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-6 min-w-0"
     >
-      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200 pb-5 min-w-0">
+      <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-200 pb-5 min-w-0">
         <div class="min-w-0">
           <div class="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-            <span class="font-semibold text-slate-700">{{ activeReport.targetType }}</span>
+            <span class="font-semibold text-slate-800">{{ activeReport.targetType }}</span>
+            <span aria-hidden="true">·</span>
+            <span
+              :class="[
+                'font-semibold',
+                getBandClass(activeReport.recommendationBand || activeReport.verdict),
+              ]"
+            >
+              {{ activeReport.recommendationBand || activeReport.verdict }}
+            </span>
             <span aria-hidden="true">·</span>
             <span>{{ activeReport.verdict }}</span>
           </div>
           <h2 class="font-display text-lg sm:text-xl font-semibold text-slate-900 mt-1 break-words">
             {{ activeReport.targetName }}
           </h2>
+          <p class="text-xs text-slate-500 mt-1 break-words">
+            {{
+              activeReport.trackRubricUsed ||
+              (TRACK_RUBRICS[activeReport.targetType]
+                ? `${TRACK_RUBRICS[activeReport.targetType].label} — ${TRACK_RUBRICS[activeReport.targetType].focus}`
+                : '')
+            }}
+          </p>
         </div>
 
-        <div class="text-left sm:text-right shrink-0">
-          <span class="block text-xs text-slate-500">Readiness Score</span>
-          <span
-            :class="[
-              'font-mono tabular-nums text-3xl font-semibold',
-              activeReport.fitScore >= 75
-                ? 'text-emerald-700'
-                : activeReport.fitScore >= 55
-                ? 'text-indigo-700'
-                : 'text-amber-700',
-            ]"
-          >
-            {{ activeReport.fitScore }}/100
-          </span>
+        <div class="grid grid-cols-3 gap-4 sm:gap-6 shrink-0 border-t lg:border-t-0 pt-3 lg:pt-0 border-slate-100">
+          <div class="text-left lg:text-right">
+            <span class="block text-[11px] font-medium text-slate-500">Hard Eligibility</span>
+            <span class="font-mono tabular-nums text-xl sm:text-2xl font-semibold text-slate-900">
+              {{ activeReport.hardEligibilityScore ?? activeReport.fitScore }}/100
+            </span>
+          </div>
+          <div class="text-left lg:text-right">
+            <span class="block text-[11px] font-medium text-slate-500">Skill Alignment</span>
+            <span class="font-mono tabular-nums text-xl sm:text-2xl font-semibold text-slate-900">
+              {{ activeReport.softAlignmentScore ?? activeReport.fitScore }}/100
+            </span>
+          </div>
+          <div class="text-left lg:text-right">
+            <span class="block text-[11px] font-medium text-slate-500">Calibrated Fit</span>
+            <span
+              :class="[
+                'font-mono tabular-nums text-2xl sm:text-3xl font-semibold',
+                activeReport.fitScore >= 73
+                  ? 'text-emerald-700'
+                  : activeReport.fitScore >= 55
+                  ? 'text-indigo-700'
+                  : 'text-amber-700',
+              ]"
+            >
+              {{ activeReport.fitScore }}/100
+            </span>
+          </div>
         </div>
       </div>
 
       <p class="text-sm text-slate-700 leading-relaxed break-words">{{ activeReport.summary }}</p>
+
+      <!-- Hard Eligibility & Soft Criteria Breakdown -->
+      <div
+        v-if="(activeReport.eligibilityChecks || []).length > 0"
+        class="rounded-xl border border-slate-200 overflow-hidden"
+      >
+        <div class="bg-slate-50 px-4 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+          <h3 class="font-display text-xs sm:text-sm font-semibold text-slate-900">
+            Transparent Criteria Breakdown (Hard Eligibility vs. Soft Alignment)
+          </h3>
+          <span class="text-[11px] text-slate-500">
+            Evaluated under {{ activeReport.targetType }} rubric
+          </span>
+        </div>
+        <div class="divide-y divide-slate-200">
+          <div
+            v-for="(chk, idx) in activeReport.eligibilityChecks"
+            :key="`${chk.criterion}-${idx}`"
+            class="px-4 py-3 flex flex-col sm:flex-row sm:items-start justify-between gap-2 text-xs min-w-0"
+          >
+            <div class="space-y-0.5 min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-semibold text-slate-900">{{ chk.criterion }}</span>
+                <span aria-hidden="true" class="text-slate-300">·</span>
+                <span class="text-slate-500">{{ chk.category }}</span>
+              </div>
+              <p class="text-slate-600 leading-relaxed break-words">{{ chk.detail }}</p>
+            </div>
+            <span
+              :class="[
+                'font-semibold whitespace-nowrap shrink-0',
+                getEligibilityStatusClass(chk.status),
+              ]"
+            >
+              {{ chk.status }}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div class="rounded-lg bg-slate-100/80 border border-slate-200 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600 min-w-0">
+        <span class="break-words">
+          <strong class="text-slate-800">Freshness &amp; Portal Verification:</strong>
+          {{
+            activeReport.freshnessAdvisory ||
+            'Use this report as a decision aid. Admissions windows, cutoffs, and requisitions shift—always confirm final rules on the official portal before submitting.'
+          }}
+        </span>
+        <span
+          v-if="formatCheckedAt(activeReport.checkedAt)"
+          class="font-mono tabular-nums text-[11px] text-slate-500 whitespace-nowrap shrink-0"
+        >
+          Checked {{ formatCheckedAt(activeReport.checkedAt) }}
+        </span>
+      </div>
 
       <div class="grid grid-cols-1 md:grid-cols-3 gap-6 pt-2 border-t border-slate-200">
         <div class="space-y-2.5 min-w-0">

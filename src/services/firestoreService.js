@@ -92,7 +92,7 @@ export async function listTrackedOpportunities(uid) {
     const q = query(
       collection(db, 'students', uid, 'trackedOpportunities'),
       where('studentId', '==', uid),
-      limit(100)
+      limit(250)
     );
     const snap = await getDocs(q);
     return snap.docs
@@ -110,74 +110,108 @@ export async function upsertTrackedOpportunities(uid, items) {
   try {
     const existingList = await listTrackedOpportunities(uid);
     const existingMap = new Map(existingList.map((e) => [e.opportunityId, e]));
+    const safeItems = items.slice(0, 200);
 
-    const batch = writeBatch(db);
-    for (const item of items.slice(0, 100)) {
-      const safeId = sanitizeId(item.opportunityId);
-      const ref = doc(db, 'students', uid, 'trackedOpportunities', safeId);
-      const prev = existingMap.get(safeId);
+    for (let offset = 0; offset < safeItems.length; offset += 100) {
+      const chunk = safeItems.slice(offset, offset + 100);
+      const batch = writeBatch(db);
+      for (const item of chunk) {
+        const safeId = sanitizeId(item.opportunityId);
+        const ref = doc(db, 'students', uid, 'trackedOpportunities', safeId);
+        const prev = existingMap.get(safeId);
 
-      const payload = {
-        studentId: uid,
-        opportunityId: safeId,
-        title: String(item.title ?? 'Opportunity').trim().slice(0, 200) || 'Opportunity',
-        organization: String(item.organization ?? 'Organization').trim().slice(0, 160) || 'Organization',
-        category: item.category,
-        location: String(item.location ?? 'Global').slice(0, 120),
-        domainTags: clampStringList(item.domainTags, 10, 80),
-        requiredSkills: clampStringList(item.requiredSkills, 20, 80),
-        deadlineDate: String(item.deadlineDate ?? 'Rolling').slice(0, 40),
-        windowStatus: item.windowStatus,
-        sourceUrl: String(item.sourceUrl ?? '').slice(0, 500),
-        sourceType: item.sourceType,
-        matchScore: Math.max(0, Math.min(100, Math.round(Number(item.matchScore) || 0))),
-        matchExplanation: String(item.matchExplanation ?? '').slice(0, 1000),
-        matchedSkills: clampStringList(item.matchedSkills, 20, 80),
-        missingSkills: clampStringList(item.missingSkills, 20, 80),
-        userStatus: prev ? prev.userStatus : item.userStatus,
-      };
+        const payload = {
+          studentId: uid,
+          opportunityId: safeId,
+          title: String(item.title ?? 'Opportunity').trim().slice(0, 200) || 'Opportunity',
+          organization: String(item.organization ?? 'Organization').trim().slice(0, 160) || 'Organization',
+          category: item.category,
+          location: String(item.location ?? 'Global').slice(0, 120),
+          domainTags: clampStringList(item.domainTags, 10, 80),
+          requiredSkills: clampStringList(item.requiredSkills, 20, 80),
+          deadlineDate: String(item.deadlineDate ?? 'Rolling').slice(0, 40),
+          windowStatus: item.windowStatus,
+          sourceUrl: String(item.sourceUrl ?? '').slice(0, 500),
+          sourceType: item.sourceType,
+          matchScore: Math.max(0, Math.min(100, Math.round(Number(item.matchScore) || 0))),
+          matchExplanation: String(item.matchExplanation ?? '').slice(0, 1000),
+          matchedSkills: clampStringList(item.matchedSkills, 20, 80),
+          missingSkills: clampStringList(item.missingSkills, 20, 80),
+          userStatus: prev ? prev.userStatus : item.userStatus,
+        };
 
-      if (prev) {
-        batch.update(ref, {
-          title: payload.title,
-          organization: payload.organization,
-          category: payload.category,
-          location: payload.location,
-          domainTags: payload.domainTags,
-          requiredSkills: payload.requiredSkills,
-          deadlineDate: payload.deadlineDate,
-          windowStatus: payload.windowStatus,
-          sourceUrl: payload.sourceUrl,
-          sourceType: payload.sourceType,
-          matchScore: payload.matchScore,
-          matchExplanation: payload.matchExplanation,
-          matchedSkills: payload.matchedSkills,
-          missingSkills: payload.missingSkills,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.set(ref, {
-          ...payload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        if (prev) {
+          batch.update(ref, {
+            title: payload.title,
+            organization: payload.organization,
+            category: payload.category,
+            location: payload.location,
+            domainTags: payload.domainTags,
+            requiredSkills: payload.requiredSkills,
+            deadlineDate: payload.deadlineDate,
+            windowStatus: payload.windowStatus,
+            sourceUrl: payload.sourceUrl,
+            sourceType: payload.sourceType,
+            matchScore: payload.matchScore,
+            matchExplanation: payload.matchExplanation,
+            matchedSkills: payload.matchedSkills,
+            missingSkills: payload.missingSkills,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(ref, {
+            ...payload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
+      await batch.commit();
     }
-    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
-export async function updateOpportunityStatus(uid, oppId, userStatus) {
+export async function updateOpportunityStatus(uid, oppId, userStatus, fallbackOpp) {
   const safeId = sanitizeId(oppId);
   const path = `students/${uid}/trackedOpportunities/${safeId}`;
+  const ref = doc(db, 'students', uid, 'trackedOpportunities', safeId);
   try {
-    await updateDoc(doc(db, 'students', uid, 'trackedOpportunities', safeId), {
+    await updateDoc(ref, {
       userStatus,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
+    if (code === 'not-found' && fallbackOpp) {
+      try {
+        await setDoc(ref, {
+          studentId: uid,
+          opportunityId: safeId,
+          title: String(fallbackOpp.title ?? 'Opportunity').trim().slice(0, 200) || 'Opportunity',
+          organization: String(fallbackOpp.organization ?? 'Organization').trim().slice(0, 160) || 'Organization',
+          category: fallbackOpp.category || "Master's",
+          location: String(fallbackOpp.location ?? 'Global').slice(0, 120),
+          domainTags: clampStringList(fallbackOpp.domainTags, 10, 80),
+          requiredSkills: clampStringList(fallbackOpp.requiredSkills, 20, 80),
+          deadlineDate: String(fallbackOpp.deadlineDate ?? 'Rolling').slice(0, 40),
+          windowStatus: fallbackOpp.windowStatus || 'Open',
+          sourceUrl: String(fallbackOpp.sourceUrl ?? '').slice(0, 500),
+          sourceType: fallbackOpp.sourceType || 'Curated Catalog',
+          matchScore: Math.max(0, Math.min(100, Math.round(Number(fallbackOpp.matchScore) || 0))),
+          matchExplanation: String(fallbackOpp.matchExplanation ?? '').slice(0, 1000),
+          matchedSkills: clampStringList(fallbackOpp.matchedSkills, 20, 80),
+          missingSkills: clampStringList(fallbackOpp.missingSkills, 20, 80),
+          userStatus,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        return;
+      } catch (createErr) {
+        handleFirestoreError(createErr, OperationType.CREATE, path);
+      }
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -298,5 +332,52 @@ export async function saveFitCheckReport(uid, checkId, report) {
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function clearStudentResumeAndData(uid, fallbackName, fallbackEmail) {
+  const path = `students/${uid}`;
+  try {
+    const subcollections = ['trackedOpportunities', 'notifications', 'fitChecks'];
+    for (const subName of subcollections) {
+      const colRef = collection(db, 'students', uid, subName);
+      const snap = await getDocs(query(colRef, limit(250)));
+      if (!snap.empty) {
+        const refs = snap.docs.map((d) => d.ref);
+        for (let i = 0; i < refs.length; i += 200) {
+          const batch = writeBatch(db);
+          for (const ref of refs.slice(i, i + 200)) {
+            batch.delete(ref);
+          }
+          await batch.commit();
+        }
+      }
+    }
+
+    const studentRef = doc(db, 'students', uid);
+    const snap = await getDoc(studentRef);
+    if (snap.exists()) {
+      await updateDoc(studentRef, {
+        name: (String(fallbackName || 'Student').trim() || 'Student').slice(0, 120),
+        email: (String(fallbackEmail || 'student@example.edu').trim() || 'student@example.edu').slice(0, 200),
+        degreeYear: '',
+        university: '',
+        gpa: '',
+        academicHighlights: [],
+        domains: [],
+        skills: [],
+        resumeSummary: '',
+        resumeFileName: '',
+        targetTracks: ['Internship', "Master's", 'Job'],
+        notifyInApp: false,
+        notifyBrowser: false,
+        notifyEmail: false,
+        emailDigestFrequency: 'daily',
+        autoFillFromResume: true,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

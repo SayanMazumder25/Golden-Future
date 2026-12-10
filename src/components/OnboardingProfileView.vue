@@ -7,7 +7,9 @@ import {
   Loader2,
   Mail,
   Plus,
+  ShieldCheck,
   Smartphone,
+  Trash2,
   Upload,
   X,
 } from 'lucide-vue-next';
@@ -39,6 +41,10 @@ const props = defineProps({
     required: true,
   },
   onSaveProfile: {
+    type: Function,
+    required: true,
+  },
+  onClearAllData: {
     type: Function,
     required: true,
   },
@@ -75,6 +81,9 @@ const parseSuccess = ref(null);
 const lastExtracted = ref(null);
 const formError = ref(null);
 const browserPerm = ref(getBrowserNotificationPermission());
+const confirmClearOpen = ref(false);
+const clearingData = ref(false);
+const clearError = ref(null);
 
 function applyParsedFields(extracted) {
   if (extracted.name) name.value = extracted.name;
@@ -252,6 +261,36 @@ async function handleSubmit() {
     },
     true
   );
+}
+
+async function handleConfirmClearData() {
+  clearingData.value = true;
+  clearError.value = null;
+  try {
+    await props.onClearAllData();
+    degreeYear.value = '';
+    university.value = '';
+    gpa.value = '';
+    academicHighlightsText.value = '';
+    domainsText.value = '';
+    skills.value = [];
+    resumeSummary.value = '';
+    resumeFileName.value = '';
+    pastedResume.value = '';
+    selectedFile.value = null;
+    lastExtracted.value = null;
+    parseSuccess.value = null;
+    parseError.value = null;
+    notifyEmail.value = false;
+    notifyBrowser.value = false;
+    notifyInApp.value = false;
+    confirmClearOpen.value = false;
+  } catch (err) {
+    clearError.value =
+      err instanceof Error ? err.message : 'Unable to clear stored data right now.';
+  } finally {
+    clearingData.value = false;
+  }
 }
 </script>
 
@@ -654,7 +693,7 @@ async function handleSubmit() {
                   <span>Email Alert Digest</span>
                 </div>
                 <p class="text-xs text-slate-500">
-                  Dispatch matched deadline reminders to your student email.
+                  Automated 06:00 AM daily list of open, strong-fit opportunities for your email.
                 </p>
               </div>
             </label>
@@ -663,8 +702,8 @@ async function handleSubmit() {
               v-model="emailDigestFrequency"
               class="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-indigo-600 focus:outline-none"
             >
-              <option value="instant">Instant on new high match</option>
-              <option value="daily">Daily morning digest</option>
+              <option value="daily">Daily at 06:00 AM (Automated cron beat)</option>
+              <option value="instant">Instant on new high match + 06:00 AM beat</option>
               <option value="weekly">Weekly deadline summary</option>
             </select>
           </div>
@@ -678,7 +717,7 @@ async function handleSubmit() {
         {{ formError }}
       </div>
 
-      <div class="flex items-center justify-end gap-3 pb-6">
+      <div class="flex items-center justify-end gap-3">
         <button
           type="submit"
           :disabled="saving"
@@ -697,5 +736,88 @@ async function handleSubmit() {
         </button>
       </div>
     </form>
+
+    <!-- Section 4: Resume Privacy & Data Controls -->
+    <section class="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4 min-w-0">
+      <div class="flex items-start gap-3">
+        <div class="p-2 bg-slate-100 rounded-lg text-slate-700 shrink-0">
+          <ShieldCheck class="w-5 h-5" />
+        </div>
+        <div class="space-y-1 min-w-0">
+          <h2 class="font-display text-lg font-semibold text-slate-900">
+            04. Resume Privacy &amp; Data Controls
+          </h2>
+          <p class="text-sm text-slate-600 leading-relaxed">
+            Your resume is yours. Here is exactly what Golden Future reads, where it lives, and how you can remove it at any time.
+          </p>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs text-slate-600 pt-1">
+        <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
+          <p class="font-semibold text-slate-900">What is extracted &amp; saved</p>
+          <p class="leading-relaxed">
+            Only the structured fields shown above (name, email, degree/grad year, university, GPA, highlights, domains, skills, and summary) are saved in your private Google-authenticated account.
+          </p>
+        </div>
+        <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
+          <p class="font-semibold text-slate-900">No file archive or leaked keys</p>
+          <p class="leading-relaxed">
+            Uploaded PDF/Word files are processed transiently on the server for text extraction and are not retained as downloadable files. API keys and email webhooks stay strictly server-side.
+          </p>
+        </div>
+        <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
+          <p class="font-semibold text-slate-900">Full edit &amp; instant wipe</p>
+          <p class="leading-relaxed">
+            You can edit or clear any field above before saving, or wipe all stored resume fields, shortlist status, fit reports, alerts, and 06:00 AM digest data below.
+          </p>
+        </div>
+      </div>
+
+      <div
+        v-if="clearError"
+        class="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800 break-words"
+      >
+        {{ clearError }}
+      </div>
+
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-slate-200">
+        <p class="text-xs text-slate-500">
+          Need a clean slate? This removes all extracted resume data and history immediately.
+        </p>
+
+        <div v-if="!confirmClearOpen" class="shrink-0">
+          <button
+            type="button"
+            class="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-lg hover:bg-rose-100 transition-colors whitespace-nowrap"
+            @click="confirmClearOpen = true"
+          >
+            <Trash2 class="w-3.5 h-3.5" />
+            Delete Resume &amp; Clear Stored Data
+          </button>
+        </div>
+
+        <div v-else class="flex flex-wrap items-center gap-2 shrink-0">
+          <span class="text-xs font-medium text-rose-800">Confirm permanent wipe?</span>
+          <button
+            type="button"
+            :disabled="clearingData"
+            class="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-rose-600 rounded-lg hover:bg-rose-700 disabled:opacity-60 transition-colors whitespace-nowrap"
+            @click="handleConfirmClearData"
+          >
+            <Loader2 v-if="clearingData" class="w-3.5 h-3.5 animate-spin" />
+            {{ clearingData ? 'Clearing...' : 'Yes, Delete Stored Data' }}
+          </button>
+          <button
+            type="button"
+            :disabled="clearingData"
+            class="px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap"
+            @click="confirmClearOpen = false"
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    </section>
   </div>
 </template>

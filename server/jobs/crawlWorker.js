@@ -1,5 +1,9 @@
 import { globalInstitutionDb } from '../models/globalInstitutionDb.js';
-import { BASE_OPPORTUNITY_CATALOG, CRAWL_DISCOVERY_WAVE } from '../models/opportunityCatalog.js';
+import {
+  BASE_OPPORTUNITY_CATALOG,
+  CRAWL_DISCOVERY_WAVE,
+  enrichCatalogItemWithMetadata,
+} from '../models/opportunityCatalog.js';
 import {
   isNotExpiredForCurrentDate,
   refreshAndVerifyCatalog,
@@ -17,11 +21,12 @@ const MONITORED_SOURCES = [
 
 class RadarCrawlWorker {
   constructor() {
+    const bootIso = new Date().toISOString();
     this.indexedCatalog = BASE_OPPORTUNITY_CATALOG.filter((item) =>
       isNotExpiredForCurrentDate(item.deadlineDate)
-    );
+    ).map((item) => enrichCatalogItemWithMetadata(item, bootIso));
     this.discoveryCursor = 0;
-    this.lastCrawlAt = new Date().toISOString();
+    this.lastCrawlAt = bootIso;
     this.nextScheduledCrawlAt = new Date(Date.now() + CRAWL_INTERVAL_MS).toISOString();
     this.crawlCycleCount = 1;
     this.lastTrigger = 'bootstrap';
@@ -95,6 +100,7 @@ class RadarCrawlWorker {
 
   runCycle(trigger) {
     const now = new Date();
+    const nowIso = now.toISOString();
     const newlyDiscovered = [];
 
     if (this.discoveryCursor < CRAWL_DISCOVERY_WAVE.length) {
@@ -104,11 +110,17 @@ class RadarCrawlWorker {
         this.discoveryCursor + batchSize
       )
         .filter((item) => isNotExpiredForCurrentDate(item.deadlineDate))
-        .map((item) => ({
-          ...item,
-          sourceType: trigger === 'manual' ? 'On-Demand Check' : 'Scheduled Crawl',
-          discoveredAt: now.toISOString(),
-        }));
+        .map((item) =>
+          enrichCatalogItemWithMetadata(
+            {
+              ...item,
+              sourceType: trigger === 'manual' ? 'On-Demand Check' : 'Scheduled Crawl',
+              discoveredAt: nowIso,
+              lastVerifiedAt: nowIso,
+            },
+            nowIso
+          )
+        );
 
       for (const item of slice) {
         if (!this.indexedCatalog.some((existing) => existing.opportunityId === item.opportunityId)) {
