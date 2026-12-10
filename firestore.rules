@@ -1,0 +1,297 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default-deny all reads and writes
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Connectivity probe endpoint (non-PII, read-only single doc get)
+    match /test/connection {
+      allow get: if true;
+      allow list, create, update, delete: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(studentId) {
+      return isSignedIn() && request.auth.uid == studentId;
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isBoundedStringList(arr, maxItems, maxItemLen) {
+      return arr is list
+        && arr.size() <= maxItems
+        && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= maxItemLen));
+    }
+
+    function studentExists(studentId) {
+      return exists(/databases/$(database)/documents/students/$(studentId));
+    }
+
+    function isValidStudentProfile(data, studentId) {
+      return data.keys().hasAll([
+          'uid', 'name', 'email', 'degreeYear', 'university', 'gpa',
+          'academicHighlights', 'domains', 'skills', 'resumeSummary',
+          'resumeFileName', 'targetTracks', 'notifyInApp', 'notifyBrowser',
+          'notifyEmail', 'emailDigestFrequency', 'autoFillFromResume',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'name', 'email', 'degreeYear', 'university', 'gpa',
+          'academicHighlights', 'domains', 'skills', 'resumeSummary',
+          'resumeFileName', 'targetTracks', 'notifyInApp', 'notifyBrowser',
+          'notifyEmail', 'emailDigestFrequency', 'autoFillFromResume',
+          'createdAt', 'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == studentId
+        && data.uid == request.auth.uid
+        && isNonEmptyString(data.name, 120)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && isBoundedString(data.degreeYear, 120)
+        && isBoundedString(data.university, 160)
+        && isBoundedString(data.gpa, 40)
+        && isBoundedStringList(data.academicHighlights, 15, 220)
+        && isBoundedStringList(data.domains, 15, 100)
+        && isBoundedStringList(data.skills, 40, 80)
+        && isBoundedString(data.resumeSummary, 2000)
+        && isBoundedString(data.resumeFileName, 180)
+        && data.targetTracks is list
+        && data.targetTracks.size() >= 1
+        && data.targetTracks.size() <= 3
+        && data.targetTracks.hasOnly(["Internship", "Master's", "Job"])
+        && data.notifyInApp is bool
+        && data.notifyBrowser is bool
+        && data.notifyEmail is bool
+        && data.emailDigestFrequency in ['instant', 'daily', 'weekly']
+        && data.autoFillFromResume is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTrackedOpportunity(data, studentId, oppId) {
+      return data.keys().hasAll([
+          'studentId', 'opportunityId', 'title', 'organization', 'category',
+          'location', 'domainTags', 'requiredSkills', 'deadlineDate',
+          'windowStatus', 'sourceUrl', 'sourceType', 'matchScore',
+          'matchExplanation', 'matchedSkills', 'missingSkills', 'userStatus',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'studentId', 'opportunityId', 'title', 'organization', 'category',
+          'location', 'domainTags', 'requiredSkills', 'deadlineDate',
+          'windowStatus', 'sourceUrl', 'sourceType', 'matchScore',
+          'matchExplanation', 'matchedSkills', 'missingSkills', 'userStatus',
+          'createdAt', 'updatedAt'
+        ])
+        && data.studentId is string
+        && data.studentId == studentId
+        && data.studentId == request.auth.uid
+        && isValidId(data.opportunityId)
+        && data.opportunityId == oppId
+        && isNonEmptyString(data.title, 200)
+        && isNonEmptyString(data.organization, 160)
+        && data.category in ["Internship", "Master's", "Job"]
+        && isBoundedString(data.location, 120)
+        && isBoundedStringList(data.domainTags, 10, 80)
+        && isBoundedStringList(data.requiredSkills, 20, 80)
+        && isBoundedString(data.deadlineDate, 40)
+        && data.windowStatus in ['Open', 'Closing Soon', 'Rolling', 'Upcoming']
+        && isBoundedString(data.sourceUrl, 500)
+        && data.sourceType in ['Scheduled Crawl', 'On-Demand Check', 'Curated Catalog']
+        && data.matchScore is number
+        && data.matchScore >= 0
+        && data.matchScore <= 100
+        && isBoundedString(data.matchExplanation, 1000)
+        && isBoundedStringList(data.matchedSkills, 20, 80)
+        && isBoundedStringList(data.missingSkills, 20, 80)
+        && data.userStatus in ['new', 'saved', 'applied', 'dismissed']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAlertNotification(data, studentId) {
+      return data.keys().hasAll([
+          'studentId', 'type', 'title', 'message', 'opportunityId', 'category',
+          'read', 'channels', 'emailStatus', 'browserStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'studentId', 'type', 'title', 'message', 'opportunityId', 'category',
+          'read', 'channels', 'emailStatus', 'browserStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.studentId is string
+        && data.studentId == studentId
+        && data.studentId == request.auth.uid
+        && data.type in ['new_match', 'deadline_alert', 'crawl_summary', 'email_dispatch']
+        && isNonEmptyString(data.title, 200)
+        && isNonEmptyString(data.message, 800)
+        && isBoundedString(data.opportunityId, 128)
+        && isBoundedString(data.category, 40)
+        && data.read is bool
+        && data.channels is list
+        && data.channels.size() <= 5
+        && data.channels.hasOnly(['in_app', 'browser', 'email'])
+        && data.emailStatus in ['sent', 'queued', 'skipped', 'not_requested']
+        && data.browserStatus in ['delivered', 'unsupported', 'permission_needed', 'skipped']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFitCheckReport(data, studentId) {
+      return data.keys().hasAll([
+          'studentId', 'targetName', 'targetType', 'fitScore', 'verdict',
+          'summary', 'strengths', 'gaps', 'actionPlan', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'studentId', 'targetName', 'targetType', 'fitScore', 'verdict',
+          'summary', 'strengths', 'gaps', 'actionPlan', 'createdAt'
+        ])
+        && data.studentId is string
+        && data.studentId == studentId
+        && data.studentId == request.auth.uid
+        && isNonEmptyString(data.targetName, 200)
+        && data.targetType in ["Master's", "Internship", "Job"]
+        && data.fitScore is number
+        && data.fitScore >= 0
+        && data.fitScore <= 100
+        && isNonEmptyString(data.verdict, 80)
+        && isNonEmptyString(data.summary, 1200)
+        && isBoundedStringList(data.strengths, 10, 300)
+        && isBoundedStringList(data.gaps, 10, 300)
+        && isBoundedStringList(data.actionPlan, 10, 300)
+        && data.createdAt is timestamp;
+    }
+
+    match /students/{studentId} {
+      allow get: if isValidId(studentId) && isOwner(studentId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(studentId)
+        && isOwner(studentId)
+        && isValidStudentProfile(incoming(), studentId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(studentId)
+        && isOwner(studentId)
+        && isValidStudentProfile(incoming(), studentId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'email', 'degreeYear', 'university', 'gpa',
+            'academicHighlights', 'domains', 'skills', 'resumeSummary',
+            'resumeFileName', 'targetTracks', 'notifyInApp', 'notifyBrowser',
+            'notifyEmail', 'emailDigestFrequency', 'autoFillFromResume', 'updatedAt'
+          ])
+        );
+      allow delete: if false;
+
+      match /trackedOpportunities/{oppId} {
+        allow get: if isValidId(studentId) && isValidId(oppId) && isOwner(studentId);
+        allow list: if isOwner(studentId) && existing().studentId == request.auth.uid;
+        allow create: if isVerifiedUser()
+          && isValidId(studentId)
+          && isValidId(oppId)
+          && isOwner(studentId)
+          && isValidTrackedOpportunity(incoming(), studentId, oppId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && studentExists(studentId);
+        allow update: if isVerifiedUser()
+          && isValidId(studentId)
+          && isValidId(oppId)
+          && isOwner(studentId)
+          && isValidTrackedOpportunity(incoming(), studentId, oppId)
+          && incoming().studentId == existing().studentId
+          && incoming().opportunityId == existing().opportunityId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['userStatus', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'organization', 'category', 'location', 'domainTags',
+              'requiredSkills', 'deadlineDate', 'windowStatus', 'sourceUrl',
+              'sourceType', 'matchScore', 'matchExplanation', 'matchedSkills',
+              'missingSkills', 'updatedAt'
+            ])
+          );
+        allow delete: if isVerifiedUser()
+          && isValidId(studentId)
+          && isValidId(oppId)
+          && isOwner(studentId);
+      }
+
+      match /notifications/{notifId} {
+        allow get: if isValidId(studentId) && isValidId(notifId) && isOwner(studentId);
+        allow list: if isOwner(studentId) && existing().studentId == request.auth.uid;
+        allow create: if isVerifiedUser()
+          && isValidId(studentId)
+          && isValidId(notifId)
+          && isOwner(studentId)
+          && isValidAlertNotification(incoming(), studentId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && studentExists(studentId);
+        allow update: if isVerifiedUser()
+          && isValidId(studentId)
+          && isValidId(notifId)
+          && isOwner(studentId)
+          && isValidAlertNotification(incoming(), studentId)
+          && incoming().studentId == existing().studentId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['read', 'emailStatus', 'browserStatus', 'updatedAt']);
+        allow delete: if isVerifiedUser()
+          && isValidId(studentId)
+          && isValidId(notifId)
+          && isOwner(studentId);
+      }
+
+      match /fitChecks/{checkId} {
+        allow get: if isValidId(studentId) && isValidId(checkId) && isOwner(studentId);
+        allow list: if isOwner(studentId) && existing().studentId == request.auth.uid;
+        allow create: if isVerifiedUser()
+          && isValidId(studentId)
+          && isValidId(checkId)
+          && isOwner(studentId)
+          && isValidFitCheckReport(incoming(), studentId)
+          && incoming().createdAt == request.time
+          && studentExists(studentId);
+        allow update: if false;
+        allow delete: if isVerifiedUser()
+          && isValidId(studentId)
+          && isValidId(checkId)
+          && isOwner(studentId);
+      }
+    }
+  }
+}

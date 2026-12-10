@@ -1,0 +1,6 @@
+{
+  "name": "Career & Admissions Radar",
+  "description": "Resume-first opportunity tracker for students navigating Internships, Master's admissions, and Jobs with scheduled crawl matching, fit assessments, and multi-channel alerts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

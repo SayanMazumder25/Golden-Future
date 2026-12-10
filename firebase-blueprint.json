@@ -1,0 +1,367 @@
+{
+  "entities": {
+    "StudentProfile": {
+      "title": "StudentProfile",
+      "description": "Authenticated student profile with resume-extracted skills, academic highlights, target tracks, and alert preferences.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "degreeYear": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "university": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "gpa": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "academicHighlights": {
+          "type": "array",
+          "description": "Key academic achievements extracted or entered (max 15)."
+        },
+        "domains": {
+          "type": "array",
+          "description": "Target research or engineering domains (max 15)."
+        },
+        "skills": {
+          "type": "array",
+          "description": "Technical stack and core skills (max 40)."
+        },
+        "resumeSummary": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "resumeFileName": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "targetTracks": {
+          "type": "array",
+          "description": "Active tracks among Internship, Master's, and Job (1 to 3)."
+        },
+        "notifyInApp": {
+          "type": "boolean"
+        },
+        "notifyBrowser": {
+          "type": "boolean"
+        },
+        "notifyEmail": {
+          "type": "boolean"
+        },
+        "emailDigestFrequency": {
+          "type": "string",
+          "enum": ["instant", "daily", "weekly"],
+          "maxLength": 20
+        },
+        "autoFillFromResume": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "name",
+        "email",
+        "degreeYear",
+        "university",
+        "gpa",
+        "academicHighlights",
+        "domains",
+        "skills",
+        "resumeSummary",
+        "resumeFileName",
+        "targetTracks",
+        "notifyInApp",
+        "notifyBrowser",
+        "notifyEmail",
+        "emailDigestFrequency",
+        "autoFillFromResume",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TrackedOpportunity": {
+      "title": "TrackedOpportunity",
+      "description": "Opportunity matched to a student's resume and active target tracks.",
+      "type": "object",
+      "properties": {
+        "studentId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "opportunityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "organization": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Internship", "Master's", "Job"],
+          "maxLength": 24
+        },
+        "location": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "domainTags": {
+          "type": "array"
+        },
+        "requiredSkills": {
+          "type": "array"
+        },
+        "deadlineDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "windowStatus": {
+          "type": "string",
+          "enum": ["Open", "Closing Soon", "Rolling", "Upcoming"],
+          "maxLength": 24
+        },
+        "sourceUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["Scheduled Crawl", "On-Demand Check", "Curated Catalog"],
+          "maxLength": 40
+        },
+        "matchScore": {
+          "type": "number"
+        },
+        "matchExplanation": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "matchedSkills": {
+          "type": "array"
+        },
+        "missingSkills": {
+          "type": "array"
+        },
+        "userStatus": {
+          "type": "string",
+          "enum": ["new", "saved", "applied", "dismissed"],
+          "maxLength": 24
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "studentId",
+        "opportunityId",
+        "title",
+        "organization",
+        "category",
+        "location",
+        "domainTags",
+        "requiredSkills",
+        "deadlineDate",
+        "windowStatus",
+        "sourceUrl",
+        "sourceType",
+        "matchScore",
+        "matchExplanation",
+        "matchedSkills",
+        "missingSkills",
+        "userStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AlertNotification": {
+      "title": "AlertNotification",
+      "description": "Notification record tracking newly matched opportunities, deadlines, and channel delivery status.",
+      "type": "object",
+      "properties": {
+        "studentId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["new_match", "deadline_alert", "crawl_summary", "email_dispatch"],
+          "maxLength": 40
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 800
+        },
+        "opportunityId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "read": {
+          "type": "boolean"
+        },
+        "channels": {
+          "type": "array"
+        },
+        "emailStatus": {
+          "type": "string",
+          "enum": ["sent", "queued", "skipped", "not_requested"],
+          "maxLength": 32
+        },
+        "browserStatus": {
+          "type": "string",
+          "enum": ["delivered", "unsupported", "permission_needed", "skipped"],
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "studentId",
+        "type",
+        "title",
+        "message",
+        "opportunityId",
+        "category",
+        "read",
+        "channels",
+        "emailStatus",
+        "browserStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FitCheckReport": {
+      "title": "FitCheckReport",
+      "description": "Structured Master's or Role Fit Check assessment generated from the student's resume.",
+      "type": "object",
+      "properties": {
+        "studentId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "targetName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "targetType": {
+          "type": "string",
+          "enum": ["Master's", "Internship", "Job"],
+          "maxLength": 24
+        },
+        "fitScore": {
+          "type": "number"
+        },
+        "verdict": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1200
+        },
+        "strengths": {
+          "type": "array"
+        },
+        "gaps": {
+          "type": "array"
+        },
+        "actionPlan": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "studentId",
+        "targetName",
+        "targetType",
+        "fitScore",
+        "verdict",
+        "summary",
+        "strengths",
+        "gaps",
+        "actionPlan",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/StudentProfile" },
+      "description": "Private student profile documents isolated by UID."
+    },
+    "/students/{studentId}/trackedOpportunities/{oppId}": {
+      "schema": { "$ref": "#/entities/TrackedOpportunity" },
+      "description": "Student-owned matched opportunities and application tracking statuses."
+    },
+    "/students/{studentId}/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/AlertNotification" },
+      "description": "Student-owned alert center notifications and delivery telemetry."
+    },
+    "/students/{studentId}/fitChecks/{checkId}": {
+      "schema": { "$ref": "#/entities/FitCheckReport" },
+      "description": "Student-owned saved Master's / Role Fit Check reports."
+    }
+  }
+}
