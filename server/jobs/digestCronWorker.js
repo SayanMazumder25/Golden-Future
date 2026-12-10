@@ -1,13 +1,71 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { dispatchEmailWebhook, radarCrawlWorker } from './crawlWorker.js';
 import { sanitizeStringArray, sanitizeTrackList } from '../models/opportunityCatalog.js';
-import { scoreOpportunitiesWithGemini } from '../services/geminiService.js';
+import {
+  redactSensitiveResumePii,
+  scoreOpportunitiesWithGemini,
+} from '../services/geminiService.js';
 import { isNotExpiredForCurrentDate } from '../services/liveOpportunityCrawler.js';
 
 const STATE_DIR = path.resolve(process.cwd(), 'server', 'data');
 const STATE_FILE = path.join(STATE_DIR, 'digest-cron-state.json');
 const BEAT_INTERVAL_MS = 30 * 1000;
+
+function getStateEncryptionKey() {
+  const seed =
+    process.env.DIGEST_STATE_KEY?.trim() ||
+    process.env.RADAR_CRON_SECRET?.trim() ||
+    process.env.GEMINI_API_KEY?.trim() ||
+    '';
+  if (!seed || seed === 'MY_GEMINI_API_KEY') {
+    return null;
+  }
+  return crypto
+    .createHash('sha256')
+    .update(`golden-future-digest-state::${seed}`, 'utf8')
+    .digest();
+}
+
+function encryptJsonPayload(plainObj, key) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const plaintext = Buffer.from(JSON.stringify(plainObj), 'utf8');
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return JSON.stringify(
+    {
+      enc: 'aes-256-gcm-v1',
+      iv: iv.toString('base64'),
+      tag: authTag.toString('base64'),
+      data: encrypted.toString('base64'),
+    },
+    null,
+    2
+  );
+}
+
+function decryptJsonPayload(raw, key) {
+  const outer = JSON.parse(raw);
+  if (outer?.enc === 'aes-256-gcm-v1') {
+    if (!key) {
+      throw new Error('Missing server encryption key for stored digest state.');
+    }
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      key,
+      Buffer.from(outer.iv, 'base64')
+    );
+    decipher.setAuthTag(Buffer.from(outer.tag, 'base64'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(outer.data, 'base64')),
+      decipher.final(),
+    ]);
+    return JSON.parse(decrypted.toString('utf8'));
+  }
+  return outer;
+}
 
 function safeTimeZone(tz) {
   const candidate = typeof tz === 'string' ? tz.trim() : '';
@@ -96,7 +154,7 @@ class DailyDigestCronWorker {
     try {
       if (!fs.existsSync(STATE_FILE)) return;
       const raw = fs.readFileSync(STATE_FILE, 'utf8');
-      const parsed = JSON.parse(raw);
+      const parsed = decryptJsonPayload(raw, getStateEncryptionKey());
       if (Array.isArray(parsed?.subscriptions)) {
         for (const sub of parsed.subscriptions) {
           if (sub && sub.studentKey) {
@@ -111,12 +169,26 @@ class DailyDigestCronWorker {
 
   saveState() {
     try {
-      fs.mkdirSync(STATE_DIR, { recursive: true });
+      if (this.subscriptions.size === 0) {
+        if (fs.existsSync(STATE_FILE)) {
+          fs.unlinkSync(STATE_FILE);
+        }
+        return;
+      }
+      const key = getStateEncryptionKey();
+      if (!key) {
+        // Do not write unencrypted student schedules to disk if no server secret key is available
+        return;
+      }
+      fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
       const payload = {
         updatedAt: new Date().toISOString(),
         subscriptions: Array.from(this.subscriptions.values()),
       };
-      fs.writeFileSync(STATE_FILE, JSON.stringify(payload, null, 2), 'utf8');
+      fs.writeFileSync(STATE_FILE, encryptJsonPayload(payload, key), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
     } catch (err) {
       console.error('Digest cron state save skipped:', err?.message || err);
     }
@@ -167,14 +239,18 @@ class DailyDigestCronWorker {
 
     const rawProfile = input.profile ?? prev?.profile ?? {};
     const profile = {
-      name: typeof rawProfile.name === 'string' ? rawProfile.name.slice(0, 120) : prev?.studentName || 'Student',
       degreeYear: typeof rawProfile.degreeYear === 'string' ? rawProfile.degreeYear.slice(0, 120) : '',
       university: typeof rawProfile.university === 'string' ? rawProfile.university.slice(0, 160) : '',
       gpa: typeof rawProfile.gpa === 'string' ? rawProfile.gpa.slice(0, 40) : '',
-      academicHighlights: sanitizeStringArray(rawProfile.academicHighlights, 15, 220),
+      academicHighlights: sanitizeStringArray(rawProfile.academicHighlights, 15, 220).map((h) =>
+        redactSensitiveResumePii(h)
+      ),
       domains: sanitizeStringArray(rawProfile.domains, 15, 100),
       skills: sanitizeStringArray(rawProfile.skills, 40, 80),
-      resumeSummary: typeof rawProfile.resumeSummary === 'string' ? rawProfile.resumeSummary.slice(0, 2000) : '',
+      resumeSummary:
+        typeof rawProfile.resumeSummary === 'string'
+          ? redactSensitiveResumePii(rawProfile.resumeSummary.slice(0, 2000))
+          : '',
       targetTracks: sanitizeTrackList(rawProfile.targetTracks),
     };
 
@@ -197,11 +273,6 @@ class DailyDigestCronWorker {
       studentKey,
       studentId: typeof input.studentId === 'string' ? input.studentId.slice(0, 128) : prev?.studentId || 'guest',
       recipientEmail: recipientEmail || prev?.recipientEmail || '',
-      studentName:
-        (typeof input.studentName === 'string' && input.studentName.trim().slice(0, 120)) ||
-        profile.name ||
-        prev?.studentName ||
-        'Student',
       enabled,
       hour,
       minute,
@@ -373,7 +444,7 @@ class DailyDigestCronWorker {
     if (highlights.length > 0 && sub.recipientEmail && sub.recipientEmail.includes('@')) {
       dispatchResult = await dispatchEmailWebhook({
         recipientEmail: sub.recipientEmail,
-        studentName: sub.studentName || 'Student',
+        studentName: 'Student',
         digestFrequency: 'daily_0600_cron',
         subject: `Golden Future — ${formatTimeHHMM(sub.hour, sub.minute)} AM Available Matches (${highlights.length})`,
         summary,

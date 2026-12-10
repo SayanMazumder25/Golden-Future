@@ -755,21 +755,21 @@ async function handleConfirmClearData() {
 
       <div class="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs text-slate-600 pt-1">
         <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
-          <p class="font-semibold text-slate-900">What is extracted &amp; saved</p>
+          <p class="font-semibold text-slate-900">Scrubbed extraction &amp; owner isolation</p>
           <p class="leading-relaxed">
-            Only the structured fields shown above (name, email, degree/grad year, university, GPA, highlights, domains, skills, and summary) are saved in your private Google-authenticated account.
+            Phone numbers, street IDs, LinkedIn, and GitHub URLs are stripped out rather than stored or sent to AI scoring. Your profile lives in a private, email-verified database record that only your signed-in Google account can read or edit.
           </p>
         </div>
         <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
-          <p class="font-semibold text-slate-900">No file archive or leaked keys</p>
+          <p class="font-semibold text-slate-900">RAM-only parsing &amp; encrypted digests</p>
           <p class="leading-relaxed">
-            Uploaded PDF/Word files are processed transiently on the server for text extraction and are not retained as downloadable files. API keys and email webhooks stay strictly server-side.
+            Uploaded PDF/Word files stay strictly in server RAM during parsing and are never saved to disk. API keys stay server-side, personal alert routes verify your session token, and scheduled digest state is AES-256-GCM encrypted at rest.
           </p>
         </div>
         <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
-          <p class="font-semibold text-slate-900">Full edit &amp; instant wipe</p>
+          <p class="font-semibold text-slate-900">Zero external reuse &amp; instant wipe</p>
           <p class="leading-relaxed">
-            You can edit or clear any field above before saving, or wipe all stored resume fields, shortlist status, fit reports, alerts, and 06:00 AM digest data below.
+            Your resume is used solely for your own opportunity matching and fit checks—never shared with third parties or searchable by other users. You can edit any field or permanently wipe all stored records below.
           </p>
         </div>
       </div>

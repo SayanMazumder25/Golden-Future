@@ -1,7 +1,24 @@
-export async function apiRequest(url, options) {
+import { auth } from '../lib/firebase.js';
+
+export async function apiRequest(url, options = {}) {
+  const nextOptions = { ...options };
+  const headers = new Headers(options.headers || {});
+
+  if (auth.currentUser && !headers.has('Authorization')) {
+    try {
+      const token = await auth.currentUser.getIdToken();
+      if (token) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
+    } catch {
+      // Proceed without bearer header if token lookup fails
+    }
+  }
+  nextOptions.headers = headers;
+
   let response;
   try {
-    response = await fetch(url, options);
+    response = await fetch(url, nextOptions);
   } catch {
     throw new Error(
       'Unable to reach the server right now. Check your connection and try again.'

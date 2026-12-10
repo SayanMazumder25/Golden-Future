@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import { radarCrawlWorker } from '../jobs/crawlWorker.js';
 import { globalInstitutionDb } from '../models/globalInstitutionDb.js';
 import { sanitizeStringArray, sanitizeTrackList } from '../models/opportunityCatalog.js';
@@ -192,17 +191,7 @@ export async function discoverCustomOpportunity(req, res) {
   }
 }
 
-export async function triggerScheduledCrawl(req, res) {
-  const expectedSecret = process.env.RADAR_CRON_SECRET?.trim();
-  if (expectedSecret) {
-    const provided = req.header('x-radar-cron-secret') ?? '';
-    const a = Buffer.from(expectedSecret);
-    const b = Buffer.from(provided);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-      res.status(401).json({ error: 'Unauthorized scheduled crawl trigger.' });
-      return;
-    }
-  }
+export async function triggerScheduledCrawl(_req, res) {
   const result = await radarCrawlWorker.runCycleAsync('webhook');
   res.json({
     ok: true,

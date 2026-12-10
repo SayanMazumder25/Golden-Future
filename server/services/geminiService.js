@@ -169,6 +169,43 @@ function extractReadableTextFromLegacyDoc(buffer) {
   return best.slice(0, 32000);
 }
 
+export function redactSensitiveResumePii(rawText, { keepEmail = false } = {}) {
+  if (typeof rawText !== 'string' || !rawText) return '';
+  let scrubbed = rawText;
+  // Scrub LinkedIn, GitHub, GitLab, Twitter/X, and arbitrary personal URLs
+  scrubbed = scrubbed.replace(
+    /(?:https?:\/\/)?(?:www\.)?(?:linkedin\.com|lnkd\.in)\/[^\s|,;)\]>]+/gi,
+    '[REDACTED_LINKEDIN]'
+  );
+  scrubbed = scrubbed.replace(
+    /(?:https?:\/\/)?(?:www\.)?(?:github\.com|gitlab\.com|bitbucket\.org)\/[^\s|,;)\]>]+/gi,
+    '[REDACTED_GITHUB]'
+  );
+  scrubbed = scrubbed.replace(/https?:\/\/[^\s|,;)\]>]+/gi, '[REDACTED_URL]');
+  // Scrub phone numbers (international, US, India +91, spaced/dashed)
+  scrubbed = scrubbed.replace(
+    /(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?)?\d{3,5}[\s.-]?\d{3,5}[\s.-]?\d{2,5}/g,
+    (match) => {
+      const digits = match.replace(/\D/g, '');
+      // Avoid redacting 4-digit graduation years (2024-2030) or short GPA numbers
+      if (digits.length >= 8 && digits.length <= 15) {
+        return '[REDACTED_PHONE]';
+      }
+      return match;
+    }
+  );
+  // Scrub common sensitive IDs (SSN / Aadhaar-style 12-digit grouped IDs)
+  scrubbed = scrubbed.replace(/\b\d{3}-\d{2}-\d{4}\b/g, '[REDACTED_ID]');
+  scrubbed = scrubbed.replace(/\b\d{4}[\s-]\d{4}[\s-]\d{4}\b/g, '[REDACTED_ID]');
+  if (!keepEmail) {
+    scrubbed = scrubbed.replace(
+      /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g,
+      '[REDACTED_EMAIL]'
+    );
+  }
+  return scrubbed;
+}
+
 export async function parseResumeWithGemini(params) {
   const mammoth = (await import('mammoth')).default;
   const ai = getGeminiClient();
@@ -178,6 +215,7 @@ export async function parseResumeWithGemini(params) {
   const extractionInstruction =
     'Extract structured academic and engineering profile fields from this student resume. ' +
     'Return clean, factual values grounded strictly in the resume content. ' +
+    'NEVER extract or echo phone numbers, street addresses, LinkedIn URLs, GitHub links, social handles, or government IDs in resumeSummary or highlights. ' +
     'If a field is missing, return an empty string or empty array rather than inventing details. ' +
     'Keep academicHighlights concise (max 8 bullets), domains concise (max 8 topics), and skills normalized (max 25 technical skills).';
 
@@ -261,7 +299,8 @@ export async function parseResumeWithGemini(params) {
         'The uploaded Word (.docx) document appears to contain no selectable text (for example, scanned images only). Try exporting as PDF or pasting your resume text.'
       );
     }
-    contents = `${extractionInstruction}\n\nResume Content:\n${extractedText.slice(0, 32000)}`;
+    const scrubbedDocx = redactSensitiveResumePii(extractedText, { keepEmail: true });
+    contents = `${extractionInstruction}\n\nResume Content:\n${scrubbedDocx.slice(0, 32000)}`;
   } else if (
     fileBuffer &&
     (mimeType === 'application/msword' || lowerName.endsWith('.doc'))
@@ -272,19 +311,21 @@ export async function parseResumeWithGemini(params) {
         'Legacy .doc binary format could not be read cleanly. Please save your Word document as .docx or .pdf, or paste the text directly.'
       );
     }
-    contents = `${extractionInstruction}\n\nResume Content:\n${legacyText}`;
+    const scrubbedLegacy = redactSensitiveResumePii(legacyText, { keepEmail: true });
+    contents = `${extractionInstruction}\n\nResume Content:\n${scrubbedLegacy}`;
   } else {
     const rawText = (fileBuffer ? fileBuffer.toString('utf-8') : text ?? '').trim();
     if (!rawText) {
       throw new Error('Please upload a PDF, Word (.docx), or TXT resume, or paste your resume text.');
     }
-    contents = `${extractionInstruction}\n\nResume Content:\n${rawText.slice(0, 32000)}`;
+    const scrubbedText = redactSensitiveResumePii(rawText, { keepEmail: true });
+    contents = `${extractionInstruction}\n\nResume Content:\n${scrubbedText.slice(0, 32000)}`;
   }
 
   const response = await generateContentWithFailover(ai, {
     contents,
     systemInstruction:
-      "You are a precise academic & technical resume parser for students applying to internships, Master's programs, and early-career engineering roles.",
+      "You are a precise academic & technical resume parser for students applying to internships, Master's programs, and early-career engineering roles. Strictly omit phone numbers, addresses, LinkedIn/GitHub URLs, and personal IDs from extracted outputs.",
     responseSchema,
     depth: 'minimal',
   });
@@ -416,10 +457,12 @@ async function scoreBatchWithGemini(ai, profile, opportunities) {
       degreeYear: profile.degreeYear,
       university: profile.university,
       gpa: profile.gpa,
-      academicHighlights: profile.academicHighlights.slice(0, 10),
+      academicHighlights: (profile.academicHighlights || [])
+        .slice(0, 10)
+        .map((h) => redactSensitiveResumePii(h)),
       domains: profile.domains.slice(0, 10),
       skills: profile.skills.slice(0, 30),
-      resumeSummary: profile.resumeSummary.slice(0, 1200),
+      resumeSummary: redactSensitiveResumePii((profile.resumeSummary || '').slice(0, 1200)),
       targetTracks: profile.targetTracks,
     },
     opportunities: opportunities.map((o) => ({
@@ -737,10 +780,12 @@ export async function runFitCheckWithGemini(params) {
       degreeYear: profile.degreeYear,
       university: profile.university,
       gpa: profile.gpa,
-      academicHighlights: profile.academicHighlights,
+      academicHighlights: (profile.academicHighlights || []).map((h) =>
+        redactSensitiveResumePii(h)
+      ),
       domains: profile.domains,
       skills: profile.skills,
-      resumeSummary: profile.resumeSummary,
+      resumeSummary: redactSensitiveResumePii(profile.resumeSummary || ''),
     },
   });
 
@@ -950,14 +995,15 @@ export async function generateComprehensiveOverviewWithGemini(params) {
   const prompt = JSON.stringify({
     currentDate: new Date().toISOString().slice(0, 10),
     studentProfile: {
-      name: profile.name,
       degreeYear: profile.degreeYear,
       university: profile.university,
       gpa: profile.gpa,
-      academicHighlights: profile.academicHighlights,
+      academicHighlights: (profile.academicHighlights || []).map((h) =>
+        redactSensitiveResumePii(h)
+      ),
       domains: profile.domains,
       skills: profile.skills,
-      resumeSummary: profile.resumeSummary,
+      resumeSummary: redactSensitiveResumePii(profile.resumeSummary || ''),
       targetTracks: profile.targetTracks,
     },
     locationPreferences: {
@@ -1107,7 +1153,17 @@ export async function discoverCustomOpportunityWithGemini(params) {
     requestedTarget: query,
     preferredCategory: preferredCategory ?? 'Auto-detect',
     preferredLocation: preferredLocation || 'Global',
-    studentProfile: profile,
+    studentProfile: {
+      degreeYear: profile.degreeYear,
+      university: profile.university,
+      gpa: profile.gpa,
+      academicHighlights: (profile.academicHighlights || []).map((h) =>
+        redactSensitiveResumePii(h)
+      ),
+      domains: profile.domains,
+      skills: profile.skills,
+      resumeSummary: redactSensitiveResumePii(profile.resumeSummary || ''),
+    },
   });
 
   const response = await generateContentWithFailover(ai, {

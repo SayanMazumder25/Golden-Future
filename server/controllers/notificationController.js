@@ -1,15 +1,24 @@
-import crypto from 'node:crypto';
 import { dispatchEmailWebhook } from '../jobs/crawlWorker.js';
 import { dailyDigestWorker } from '../jobs/digestCronWorker.js';
 
 export async function dispatchEmail(req, res) {
   try {
+    const authUser = req.authUser;
     const body = req.body ?? {};
-    const recipientEmail =
-      typeof body.recipientEmail === 'string' ? body.recipientEmail.trim().slice(0, 200) : '';
+    const requestedEmail =
+      typeof body.recipientEmail === 'string' ? body.recipientEmail.trim().toLowerCase().slice(0, 200) : '';
+    const recipientEmail = authUser?.email || requestedEmail;
+
     if (!recipientEmail || !recipientEmail.includes('@')) {
       res.status(400).json({
-        error: 'Add a valid student email on your Profile page before dispatching an email digest.',
+        error: 'A verified Google account email is required before dispatching an email digest.',
+      });
+      return;
+    }
+
+    if (authUser?.email && requestedEmail && requestedEmail !== authUser.email) {
+      res.status(403).json({
+        error: `For your security, email digests can only be delivered to your verified account email (${authUser.email}).`,
       });
       return;
     }
@@ -25,7 +34,7 @@ export async function dispatchEmail(req, res) {
 
     const result = await dispatchEmailWebhook({
       recipientEmail,
-      studentName: typeof body.studentName === 'string' ? body.studentName.slice(0, 120) : 'Student',
+      studentName: authUser?.name || 'Student',
       digestFrequency:
         typeof body.digestFrequency === 'string' ? body.digestFrequency.slice(0, 24) : 'daily',
       subject:
@@ -48,9 +57,8 @@ export async function dispatchEmail(req, res) {
 
 export function getDigestSchedule(req, res) {
   try {
-    const studentId = typeof req.query.studentId === 'string' ? req.query.studentId : '';
-    const email = typeof req.query.email === 'string' ? req.query.email : '';
-    const schedule = dailyDigestWorker.getStatus(studentId, email);
+    const authUser = req.authUser;
+    const schedule = dailyDigestWorker.getStatus(authUser.uid, authUser.email);
     res.json({ schedule });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unable to read digest schedule.';
@@ -60,8 +68,24 @@ export function getDigestSchedule(req, res) {
 
 export function saveDigestSchedule(req, res) {
   try {
+    const authUser = req.authUser;
     const body = req.body ?? {};
-    const schedule = dailyDigestWorker.upsertSubscription(body);
+    const requestedEmail =
+      typeof body.recipientEmail === 'string' ? body.recipientEmail.trim().toLowerCase().slice(0, 200) : '';
+
+    if (authUser.email && requestedEmail && requestedEmail !== authUser.email) {
+      res.status(403).json({
+        error: `For your security, digest schedules must use your verified account email (${authUser.email}).`,
+      });
+      return;
+    }
+
+    const schedule = dailyDigestWorker.upsertSubscription({
+      ...body,
+      studentId: authUser.uid,
+      recipientEmail: authUser.email || requestedEmail,
+      studentName: authUser.name || 'Student',
+    });
     res.json({ schedule });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unable to save digest schedule.';
@@ -71,19 +95,8 @@ export function saveDigestSchedule(req, res) {
 
 export function deleteDigestSchedule(req, res) {
   try {
-    const studentId =
-      typeof req.query.studentId === 'string'
-        ? req.query.studentId
-        : typeof req.body?.studentId === 'string'
-        ? req.body.studentId
-        : '';
-    const email =
-      typeof req.query.email === 'string'
-        ? req.query.email
-        : typeof req.body?.email === 'string'
-        ? req.body.email
-        : '';
-    const outcome = dailyDigestWorker.deleteSubscription(studentId, email);
+    const authUser = req.authUser;
+    const outcome = dailyDigestWorker.deleteSubscription(authUser.uid, authUser.email);
     res.json({ ok: true, ...outcome });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unable to delete digest schedule.';
@@ -93,11 +106,27 @@ export function deleteDigestSchedule(req, res) {
 
 export async function runMorningDigestNow(req, res) {
   try {
+    const authUser = req.authUser;
     const body = req.body ?? {};
-    if (body.recipientEmail || body.profile) {
-      dailyDigestWorker.upsertSubscription(body);
+    const requestedEmail =
+      typeof body.recipientEmail === 'string' ? body.recipientEmail.trim().toLowerCase().slice(0, 200) : '';
+
+    if (authUser.email && requestedEmail && requestedEmail !== authUser.email) {
+      res.status(403).json({
+        error: `For your security, digest delivery is restricted to your verified account email (${authUser.email}).`,
+      });
+      return;
     }
-    const outcome = await dailyDigestWorker.runNowForStudent(body.studentId, body.recipientEmail);
+
+    if (authUser.email || body.profile) {
+      dailyDigestWorker.upsertSubscription({
+        ...body,
+        studentId: authUser.uid,
+        recipientEmail: authUser.email || requestedEmail,
+        studentName: authUser.name || 'Student',
+      });
+    }
+    const outcome = await dailyDigestWorker.runNowForStudent(authUser.uid, authUser.email);
     res.json({
       status: outcome.dispatchResult.status,
       providerMessage: outcome.dispatchResult.providerMessage,
@@ -112,16 +141,6 @@ export async function runMorningDigestNow(req, res) {
 }
 
 export async function triggerDailyDigestCron(req, res) {
-  const expectedSecret = process.env.RADAR_CRON_SECRET?.trim();
-  if (expectedSecret) {
-    const provided = req.header('x-radar-cron-secret') ?? '';
-    const a = Buffer.from(expectedSecret);
-    const b = Buffer.from(provided);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-      res.status(401).json({ error: 'Unauthorized daily digest cron trigger.' });
-      return;
-    }
-  }
   const forceAll = req.body?.forceAll !== false;
   const results = await dailyDigestWorker.runDueSubscriptions(forceAll);
   res.json({

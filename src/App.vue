@@ -85,7 +85,8 @@ const clientTimeZone =
     : 'Asia/Kolkata';
 
 async function syncDigestScheduleWithBackend(targetProfile, scoredList = opportunities.value, overrides = {}) {
-  const email = String(targetProfile?.email || '').trim();
+  if (!firebaseUser.value) return null;
+  const email = String(firebaseUser.value.email || targetProfile?.email || '').trim().toLowerCase();
   if (!email || !email.includes('@')) return null;
 
   try {
@@ -93,9 +94,7 @@ async function syncDigestScheduleWithBackend(targetProfile, scoredList = opportu
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        studentId: targetProfile.uid || 'guest',
         recipientEmail: email,
-        studentName: targetProfile.name || 'Student',
         enabled:
           overrides.enabled !== undefined
             ? Boolean(overrides.enabled)
@@ -108,7 +107,16 @@ async function syncDigestScheduleWithBackend(targetProfile, scoredList = opportu
           overrides.openOnly !== undefined
             ? Boolean(overrides.openOnly)
             : digestSchedule.value?.openOnly ?? true,
-        profile: targetProfile,
+        profile: {
+          degreeYear: targetProfile.degreeYear || '',
+          university: targetProfile.university || '',
+          gpa: targetProfile.gpa || '',
+          academicHighlights: targetProfile.academicHighlights || [],
+          domains: targetProfile.domains || [],
+          skills: targetProfile.skills || [],
+          resumeSummary: targetProfile.resumeSummary || '',
+          targetTracks: targetProfile.targetTracks || [],
+        },
         scoredOpportunities: Array.isArray(scoredList)
           ? scoredList
               .filter((o) => Number(o.matchScore) > 0)
@@ -130,12 +138,10 @@ async function syncDigestScheduleWithBackend(targetProfile, scoredList = opportu
   }
 }
 
-async function fetchDigestScheduleStatus(uid, email) {
+async function fetchDigestScheduleStatus() {
+  if (!firebaseUser.value) return;
   try {
-    const params = new URLSearchParams();
-    if (uid) params.set('studentId', uid);
-    if (email) params.set('email', email);
-    const data = await apiRequest(`/api/notifications/digest-schedule?${params.toString()}`);
+    const data = await apiRequest('/api/notifications/digest-schedule');
     if (data?.schedule) {
       digestSchedule.value = data.schedule;
     }
@@ -167,7 +173,7 @@ watch(
 
 watch(activeTab, (tab) => {
   if (tab === 'alerts') {
-    void fetchDigestScheduleStatus(profile.value.uid, profile.value.email);
+    void fetchDigestScheduleStatus();
   }
 });
 
@@ -570,6 +576,9 @@ async function handleRecordEmailDispatch(status, message) {
 }
 
 async function handleSaveDigestSchedule(overrides) {
+  if (!firebaseUser.value) {
+    throw new Error('Sign in with your Google account to save automated morning digest schedules.');
+  }
   const saved = await syncDigestScheduleWithBackend(profile.value, opportunities.value, overrides);
   if (!saved) {
     throw new Error('Add a valid student email on your Profile page first.');
@@ -578,21 +587,31 @@ async function handleSaveDigestSchedule(overrides) {
 }
 
 async function handleRunDigestNow(overrides) {
-  const email = String(profile.value.email || '').trim();
+  if (!firebaseUser.value) {
+    throw new Error('Sign in with your Google account to run or dispatch personal email digests.');
+  }
+  const email = String(firebaseUser.value.email || profile.value.email || '').trim().toLowerCase();
   const data = await apiRequest('/api/notifications/run-digest-now', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      studentId: profile.value.uid || 'guest',
       recipientEmail: email,
-      studentName: profile.value.name || 'Student',
       enabled: overrides?.enabled ?? true,
       hour: overrides?.hour ?? 6,
       minute: overrides?.minute ?? 0,
       timezone: overrides?.timezone || clientTimeZone,
       minFitScore: overrides?.minFitScore ?? 70,
       openOnly: overrides?.openOnly ?? true,
-      profile: profile.value,
+      profile: {
+        degreeYear: profile.value.degreeYear || '',
+        university: profile.value.university || '',
+        gpa: profile.value.gpa || '',
+        academicHighlights: profile.value.academicHighlights || [],
+        domains: profile.value.domains || [],
+        skills: profile.value.skills || [],
+        resumeSummary: profile.value.resumeSummary || '',
+        targetTracks: profile.value.targetTracks || [],
+      },
       scoredOpportunities: opportunities.value
         .filter((o) => Number(o.matchScore) > 0)
         .map((o) => ({
@@ -626,19 +645,17 @@ async function handleSaveFitCheck(firestoreSafeReport, fullReport) {
 }
 
 async function handleClearAllResumeAndData() {
-  const currentUid = firebaseUser.value ? firebaseUser.value.uid : profile.value.uid;
   const fallbackName = firebaseUser.value?.displayName || profile.value.name || 'Student';
   const fallbackEmail = firebaseUser.value?.email || profile.value.email || 'student@example.edu';
 
-  try {
-    const params = new URLSearchParams();
-    if (currentUid) params.set('studentId', currentUid);
-    if (profile.value.email) params.set('email', profile.value.email);
-    await apiRequest(`/api/notifications/digest-schedule?${params.toString()}`, {
-      method: 'DELETE',
-    });
-  } catch {
-    // Non-fatal if no schedule existed
+  if (firebaseUser.value) {
+    try {
+      await apiRequest('/api/notifications/digest-schedule', {
+        method: 'DELETE',
+      });
+    } catch {
+      // Non-fatal if no schedule existed
+    }
   }
 
   if (firebaseUser.value) {

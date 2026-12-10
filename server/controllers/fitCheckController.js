@@ -65,7 +65,6 @@ export async function runFitCheck(req, res) {
 
     const report = await runFitCheckWithGemini({
       profile: {
-        name: typeof rawProfile.name === 'string' ? rawProfile.name.slice(0, 120) : 'Student',
         degreeYear: typeof rawProfile.degreeYear === 'string' ? rawProfile.degreeYear.slice(0, 120) : '',
         university: typeof rawProfile.university === 'string' ? rawProfile.university.slice(0, 160) : '',
         gpa: typeof rawProfile.gpa === 'string' ? rawProfile.gpa.slice(0, 40) : '',

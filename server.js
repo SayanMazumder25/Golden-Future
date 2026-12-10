@@ -25,6 +25,10 @@ import {
 import { parseResume } from './server/controllers/resumeController.js';
 import { radarCrawlWorker } from './server/jobs/crawlWorker.js';
 import { dailyDigestWorker } from './server/jobs/digestCronWorker.js';
+import {
+  requireCronOrFirebaseAuth,
+  requireFirebaseAuth,
+} from './server/middleware/firebaseAuth.js';
 
 const PORT = 3000;
 
@@ -70,8 +74,12 @@ function resumeUploadMiddleware(req, res, next) {
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   app.use((_req, res, next) => {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     next();
   });
   app.use(express.json({ limit: '2mb' }));
@@ -93,14 +101,16 @@ async function startServer() {
   app.post('/api/fit-check', runFitCheck);
   app.post('/api/overview/generate', generateOverview);
 
-  // Background Jobs, Daily 06:00 AM Digest Beat & Notifications Routes
-  app.post('/api/notifications/dispatch-email', dispatchEmail);
-  app.get('/api/notifications/digest-schedule', getDigestSchedule);
-  app.post('/api/notifications/digest-schedule', saveDigestSchedule);
-  app.delete('/api/notifications/digest-schedule', deleteDigestSchedule);
-  app.post('/api/notifications/run-digest-now', runMorningDigestNow);
-  app.post('/api/workers/scheduled-crawl', triggerScheduledCrawl);
-  app.post('/api/workers/daily-digest', triggerDailyDigestCron);
+  // Authenticated Student Digest & Notification Routes
+  app.post('/api/notifications/dispatch-email', requireFirebaseAuth, dispatchEmail);
+  app.get('/api/notifications/digest-schedule', requireFirebaseAuth, getDigestSchedule);
+  app.post('/api/notifications/digest-schedule', requireFirebaseAuth, saveDigestSchedule);
+  app.delete('/api/notifications/digest-schedule', requireFirebaseAuth, deleteDigestSchedule);
+  app.post('/api/notifications/run-digest-now', requireFirebaseAuth, runMorningDigestNow);
+
+  // Protected Background Cron / Worker Routes
+  app.post('/api/workers/scheduled-crawl', requireCronOrFirebaseAuth, triggerScheduledCrawl);
+  app.post('/api/workers/daily-digest', requireCronOrFirebaseAuth, triggerDailyDigestCron);
 
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'Requested API endpoint was not found.' });
