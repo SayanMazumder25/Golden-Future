@@ -302,6 +302,9 @@ function buildDigestMimeEmail(payload) {
   </body>
 </html>`;
 
+  const wrapBase64 = (str) =>
+    (Buffer.from(str, 'utf8').toString('base64').match(/.{1,76}/g) || []).join('\r\n');
+
   const boundary = `gf_boundary_${Date.now().toString(36)}`;
   const rawMime = [
     `To: ${to}`,
@@ -311,15 +314,15 @@ function buildDigestMimeEmail(payload) {
     '',
     `--${boundary}`,
     'Content-Type: text/plain; charset="UTF-8"',
-    'Content-Transfer-Encoding: 7bit',
+    'Content-Transfer-Encoding: base64',
     '',
-    textLines.join('\r\n'),
+    wrapBase64(textLines.join('\r\n')),
     '',
     `--${boundary}`,
     'Content-Type: text/html; charset="UTF-8"',
-    'Content-Transfer-Encoding: 7bit',
+    'Content-Transfer-Encoding: base64',
     '',
-    htmlBody,
+    wrapBase64(htmlBody),
     '',
     `--${boundary}--`,
   ].join('\r\n');

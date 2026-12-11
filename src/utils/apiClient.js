@@ -1,4 +1,4 @@
-import { auth } from '../lib/firebase.js';
+import { auth, getGmailAccessToken } from '../lib/firebase.js';
 
 export async function apiRequest(url, options = {}) {
   const nextOptions = { ...options };
@@ -13,6 +13,15 @@ export async function apiRequest(url, options = {}) {
     } catch {
       // Proceed without bearer header if token lookup fails
     }
+  }
+
+  const gmailToken = getGmailAccessToken();
+  if (
+    gmailToken &&
+    !headers.has('x-gmail-access-token') &&
+    String(url).startsWith('/api/notifications/')
+  ) {
+    headers.set('x-gmail-access-token', gmailToken);
   }
   nextOptions.headers = headers;
 

@@ -227,9 +227,12 @@ async function handleAuthorizeGmail() {
     const ok = await props.onConnectGmail();
     if (ok) {
       dispatchBanner.value = `Gmail delivery connected for ${props.profile.email}.`;
+    } else {
+      needsGmailReauth.value = true;
     }
     return ok;
   } catch (err) {
+    needsGmailReauth.value = true;
     dispatchError.value =
       err instanceof Error ? err.message : 'Gmail authorization was cancelled or blocked.';
     return false;

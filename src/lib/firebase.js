@@ -76,7 +76,32 @@ export function clearGmailAccessToken() {
 }
 
 export async function connectGmailAccess() {
-  const result = await signInWithPopup(auth, googleProvider);
+  const gmailProvider = new GoogleAuthProvider();
+  for (const scope of SCOPES) {
+    gmailProvider.addScope(scope);
+  }
+  const params = { prompt: 'consent' };
+  if (auth.currentUser?.email) {
+    params.login_hint = auth.currentUser.email;
+  }
+  gmailProvider.setCustomParameters(params);
+
+  let result;
+  try {
+    result = await signInWithPopup(auth, gmailProvider);
+  } catch (err) {
+    const code = err?.code || '';
+    if (code === 'auth/popup-blocked') {
+      throw new Error(
+        'Your browser blocked the Google consent popup. Allow popups for this site and click "Authorize Gmail" again.'
+      );
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new Error('Gmail authorization popup was closed before completing permission grant.');
+    }
+    throw err;
+  }
+
   const token = setGmailAccessTokenFromResult(result);
   if (!token) {
     throw new Error('Google sign-in completed, but Gmail sending permission was not granted.');

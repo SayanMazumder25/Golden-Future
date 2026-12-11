@@ -613,6 +613,11 @@ async function handleConnectGmail() {
   return gmailConnected.value;
 }
 
+function handleGmailDisconnected() {
+  clearGmailAccessToken();
+  gmailConnected.value = false;
+}
+
 async function handleSignOut() {
   clearGmailAccessToken();
   gmailConnected.value = false;
@@ -871,44 +876,51 @@ async function handleRunDigestNow(overrides) {
     throw new Error('Sign in with your Google account to run or dispatch personal email digests.');
   }
   const email = String(firebaseUser.value.email || profile.value.email || '').trim().toLowerCase();
-  const data = await apiRequest('/api/notifications/run-digest-now', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      recipientEmail: email,
-      enabled: overrides?.enabled ?? true,
-      hour: overrides?.hour ?? 6,
-      minute: overrides?.minute ?? 0,
-      timezone: overrides?.timezone || clientTimeZone,
-      minFitScore: overrides?.minFitScore ?? 70,
-      openOnly: overrides?.openOnly ?? true,
-      profile: {
-        degreeYear: profile.value.degreeYear || '',
-        university: profile.value.university || '',
-        gpa: profile.value.gpa || '',
-        academicHighlights: profile.value.academicHighlights || [],
-        domains: profile.value.domains || [],
-        skills: profile.value.skills || [],
-        resumeSummary: profile.value.resumeSummary || '',
-        targetTracks: profile.value.targetTracks || [],
-      },
-      scoredOpportunities: opportunities.value
-        .filter((o) => Number(o.matchScore) > 0)
-        .map((o) => ({
-          opportunityId: o.opportunityId,
-          matchScore: o.matchScore,
-          matchExplanation: o.matchExplanation,
-        })),
-    }),
-  });
-  if (data?.schedule) {
-    digestSchedule.value = data.schedule;
+  try {
+    const data = await apiRequest('/api/notifications/run-digest-now', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        recipientEmail: email,
+        enabled: overrides?.enabled ?? true,
+        hour: overrides?.hour ?? 6,
+        minute: overrides?.minute ?? 0,
+        timezone: overrides?.timezone || clientTimeZone,
+        minFitScore: overrides?.minFitScore ?? 70,
+        openOnly: overrides?.openOnly ?? true,
+        profile: {
+          degreeYear: profile.value.degreeYear || '',
+          university: profile.value.university || '',
+          gpa: profile.value.gpa || '',
+          academicHighlights: profile.value.academicHighlights || [],
+          domains: profile.value.domains || [],
+          skills: profile.value.skills || [],
+          resumeSummary: profile.value.resumeSummary || '',
+          targetTracks: profile.value.targetTracks || [],
+        },
+        scoredOpportunities: opportunities.value
+          .filter((o) => Number(o.matchScore) > 0)
+          .map((o) => ({
+            opportunityId: o.opportunityId,
+            matchScore: o.matchScore,
+            matchExplanation: o.matchExplanation,
+          })),
+      }),
+    });
+    if (data?.schedule) {
+      digestSchedule.value = data.schedule;
+    }
+    await handleRecordEmailDispatch(
+      data.status || 'sent',
+      data.providerMessage || data.summary || 'Morning digest email delivered.'
+    );
+    return data;
+  } catch (err) {
+    if (err?.schedule) {
+      digestSchedule.value = err.schedule;
+    }
+    throw err;
   }
-  await handleRecordEmailDispatch(
-    data.status || 'sent',
-    data.providerMessage || data.summary || 'Morning digest email delivered.'
-  );
-  return data;
 }
 
 async function handleSaveFitCheck(firestoreSafeReport, fullReport) {
@@ -1345,7 +1357,7 @@ function openFitCheckFor(targetName, category) {
           :on-record-email-dispatch="handleRecordEmailDispatch"
           :on-save-digest-schedule="handleSaveDigestSchedule"
           :on-run-digest-now="handleRunDigestNow"
-          @gmail-disconnected="gmailConnected = false"
+          @gmail-disconnected="handleGmailDisconnected"
           @browser-permission-changed="() => (statusBanner = 'Updated browser notification permission status.')"
         />
 
