@@ -20,7 +20,16 @@ import FitCheckView from './components/FitCheckView.vue';
 import OnboardingProfileView from './components/OnboardingProfileView.vue';
 import OverviewLandscapeView from './components/OverviewLandscapeView.vue';
 import RadarFeedView from './components/RadarFeedView.vue';
-import { auth, formatReadableError, googleProvider, testConnection } from './lib/firebase.js';
+import {
+  auth,
+  clearGmailAccessToken,
+  connectGmailAccess,
+  formatReadableError,
+  getGmailAccessToken,
+  googleProvider,
+  setGmailAccessTokenFromResult,
+  testConnection,
+} from './lib/firebase.js';
 import {
   clearStudentResumeAndData,
   createNotification,
@@ -55,6 +64,7 @@ const authModalOpen = ref(false);
 
 const authReady = ref(false);
 const firebaseUser = ref(null);
+const gmailConnected = ref(false);
 const isRegistrationFlow = ref(false);
 
 const profile = ref({ ...EMPTY_STUDENT_PROFILE });
@@ -65,6 +75,8 @@ const fitHistory = ref([]);
 const overview = ref(null);
 const schedule = ref(null);
 const digestSchedule = ref(null);
+let initialHydrationDone = false;
+let lastCrawlPollAt = 0;
 
 const enrichedOpportunities = computed(() =>
   opportunities.value.map((opp) =>
@@ -191,6 +203,239 @@ async function fetchCatalogSnapshot() {
 
 let cancelledMount = false;
 let unsubscribeAuth = null;
+let crawlPollTimer = null;
+let digestBeatTimer = null;
+let checkingAutomaticDigest = false;
+
+function getTodayKeyInZone(timeZone) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timeZone || clientTimeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date());
+    const map = {};
+    for (const p of parts) map[p.type] = p.value;
+    const hour = Number(map.hour === '24' ? '0' : map.hour) || 0;
+    const minute = Number(map.minute) || 0;
+    return {
+      dateKey: `${map.year}-${map.month}-${map.day}`,
+      totalMinutes: hour * 60 + minute,
+    };
+  } catch {
+    return { dateKey: new Date().toISOString().slice(0, 10), totalMinutes: 0 };
+  }
+}
+
+async function flushPendingDigestIfReady() {
+  if (!firebaseUser.value || !getGmailAccessToken()) return false;
+  if (!digestSchedule.value?.enabled || !digestSchedule.value?.pendingAutoEmail) return false;
+  try {
+    const res = await apiRequest('/api/notifications/flush-pending-digest', {
+      method: 'POST',
+    });
+    if (res?.schedule) {
+      digestSchedule.value = res.schedule;
+    }
+    if (res?.flushed) {
+      await handleRecordEmailDispatch(
+        'sent',
+        res.summary || res.dispatchResult?.providerMessage || 'Delivered pending scheduled digest via Gmail.'
+      );
+      statusBanner.value = `Delivered scheduled digest email to ${firebaseUser.value.email} via Gmail.`;
+      return true;
+    }
+  } catch (err) {
+    if (err?.code === 'auth_required') {
+      clearGmailAccessToken();
+      gmailConnected.value = false;
+    }
+  }
+  return false;
+}
+
+async function checkAutomaticDigestBeat() {
+  gmailConnected.value = Boolean(getGmailAccessToken());
+  if (!firebaseUser.value || checkingAutomaticDigest || isRegistrationFlow.value) return;
+  checkingAutomaticDigest = true;
+  try {
+    if (!digestSchedule.value) {
+      await fetchDigestScheduleStatus();
+    }
+    const sub = digestSchedule.value;
+    if (!sub || !sub.enabled) return;
+
+    if (sub.pendingAutoEmail && getGmailAccessToken()) {
+      await flushPendingDigestIfReady();
+      return;
+    }
+
+    const nowClock = getTodayKeyInZone(sub.timezone);
+    const targetMinutes = (Number(sub.hour) || 6) * 60 + (Number(sub.minute) || 0);
+    const dueToday =
+      sub.lastRunDate !== nowClock.dateKey && nowClock.totalMinutes >= targetMinutes;
+
+    if (dueToday && (getGmailAccessToken() || sub.emailRelayConfigured)) {
+      await handleRunDigestNow({
+        enabled: sub.enabled,
+        hour: sub.hour,
+        minute: sub.minute,
+        timezone: sub.timezone,
+        minFitScore: sub.minFitScore,
+        openOnly: sub.openOnly,
+      });
+    }
+  } catch (err) {
+    if (err?.code === 'auth_required') {
+      clearGmailAccessToken();
+      gmailConnected.value = false;
+    }
+  } finally {
+    checkingAutomaticDigest = false;
+  }
+}
+
+async function pollForSixHourDiscoveries(force = false) {
+  if (!force && Date.now() - lastCrawlPollAt < 60 * 1000) return;
+  lastCrawlPollAt = Date.now();
+  try {
+    const data = await fetchCatalogSnapshot();
+    if (cancelledMount) return;
+    if (data?.schedule) {
+      schedule.value = data.schedule;
+    }
+
+    if (!firebaseUser.value || isRegistrationFlow.value || !initialHydrationDone) {
+      return;
+    }
+
+    const existingIds = new Set(opportunities.value.map((o) => o.opportunityId));
+    const tracks = profile.value.targetTracks || ['Internship', "Master's", 'Job'];
+    const newlySurfacedRaw = (data?.opportunities || []).filter(
+      (opp) => tracks.includes(opp.category) && !existingIds.has(opp.opportunityId)
+    );
+
+    if (newlySurfacedRaw.length === 0) return;
+
+    let newlyTracked = newlySurfacedRaw.map((o) =>
+      computeBaselineMatch(profile.value, o, firebaseUser.value.uid)
+    );
+
+    if (hasStudentProfileData(profile.value)) {
+      try {
+        const scoredRes = await apiRequest('/api/radar/check-now', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            runCrawl: false,
+            profile: profile.value,
+          }),
+        });
+        const scoreMap = new Map(
+          (scoredRes?.matchedOpportunities || []).map((m) => [m.opportunityId, m])
+        );
+        newlyTracked = newlySurfacedRaw.map((raw) => {
+          const hit = scoreMap.get(raw.opportunityId);
+          if (!hit) return computeBaselineMatch(profile.value, raw, firebaseUser.value.uid);
+          return {
+            ...hit,
+            studentId: firebaseUser.value.uid,
+            userStatus: 'new',
+          };
+        });
+      } catch {
+        // Keep baseline scores so 6h alerts still deliver reliably
+      }
+    }
+
+    opportunities.value = [...newlyTracked, ...opportunities.value];
+    await upsertTrackedOpportunities(firebaseUser.value.uid, newlyTracked);
+
+    const top = [...newlyTracked].sort((a, b) => b.matchScore - a.matchScore)[0];
+    const notifId = `crawl6h-${Date.now()}`;
+    const title = `${newlyTracked.length} new 6-hour crawl opportunit${newlyTracked.length === 1 ? 'y' : 'ies'} discovered`;
+    const message = top
+      ? `New match: ${top.organization} — ${top.title} (${top.matchScore}% fit, Due ${top.deadlineDate}).`
+      : 'New opportunities matching your tracks are now live in your feed.';
+
+    let browserStatus = getBrowserStatus(profile.value.notifyBrowser);
+    if (profile.value.notifyBrowser && browserStatus === 'delivered') {
+      const pushed = await sendDeviceNotification(title, { body: message });
+      if (!pushed) browserStatus = 'unsupported';
+    }
+
+    const newNotif = {
+      id: notifId,
+      studentId: firebaseUser.value.uid,
+      type: 'new_match',
+      title,
+      message,
+      opportunityId: top?.opportunityId ?? 'general',
+      category: top?.category ?? 'Golden Future',
+      read: false,
+      channels: [
+        ...(profile.value.notifyInApp ? ['in_app'] : ['in_app']),
+        ...(profile.value.notifyBrowser ? ['browser'] : []),
+        ...(profile.value.notifyEmail ? ['email'] : []),
+      ],
+      emailStatus:
+        profile.value.notifyEmail && getGmailAccessToken() ? 'queued' : 'not_requested',
+      browserStatus,
+    };
+
+    notifications.value = [newNotif, ...notifications.value];
+    const { id: _i, studentId: _s, ...notifPayload } = newNotif;
+    await createNotification(firebaseUser.value.uid, notifId, notifPayload);
+    statusBanner.value = `${title}: ${top ? `${top.organization} (${top.matchScore}% fit)` : 'Check your Opportunity Feed.'}`;
+
+    if (
+      profile.value.notifyEmail &&
+      profile.value.emailDigestFrequency === 'instant' &&
+      getGmailAccessToken() &&
+      firebaseUser.value.email
+    ) {
+      try {
+        const highlights = newlyTracked.slice(0, 6).map((o) => ({
+          title: o.title,
+          organization: o.organization,
+          deadlineDate: o.deadlineDate,
+          sourceUrl: o.sourceUrl,
+          matchScore: o.matchScore,
+        }));
+        const mailRes = await apiRequest('/api/notifications/dispatch-email', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            recipientEmail: firebaseUser.value.email,
+            digestFrequency: 'instant',
+            subject: `Golden Future — ${title}`,
+            summary: message,
+            highlights,
+          }),
+        });
+        await handleRecordEmailDispatch(
+          mailRes.status || 'sent',
+          mailRes.providerMessage || message
+        );
+      } catch {
+        // Pending email remains accessible in Alert Center
+      }
+    }
+  } catch {
+    // Non-fatal background poll
+  }
+}
+
+function handleVisibilityPoll() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+    void pollForSixHourDiscoveries(false);
+    void checkAutomaticDigestBeat();
+  }
+}
 
 onMounted(() => {
   void testConnection().then((conn) => {
@@ -214,9 +459,23 @@ onMounted(() => {
       console.error(err);
     });
 
+  crawlPollTimer = setInterval(() => {
+    void pollForSixHourDiscoveries(true);
+  }, 4 * 60 * 1000);
+
+  digestBeatTimer = setInterval(() => {
+    void checkAutomaticDigestBeat();
+  }, 60 * 1000);
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityPoll);
+  }
+
   unsubscribeAuth = onAuthStateChanged(auth, async (user) => {
     firebaseUser.value = user;
+    gmailConnected.value = Boolean(getGmailAccessToken());
     if (!user) {
+      initialHydrationDone = false;
       authReady.value = true;
       isRegistrationFlow.value = false;
       profile.value = { ...EMPTY_STUDENT_PROFILE };
@@ -315,9 +574,11 @@ onMounted(() => {
 
         notifications.value = savedNotifs;
         fitHistory.value = savedFits;
+        initialHydrationDone = true;
 
         if (savedProfile.email) {
           await syncDigestScheduleWithBackend(savedProfile, opportunities.value);
+          await checkAutomaticDigestBeat();
         }
       }
     } catch (err) {
@@ -331,13 +592,31 @@ onMounted(() => {
 onUnmounted(() => {
   cancelledMount = true;
   if (unsubscribeAuth) unsubscribeAuth();
+  if (crawlPollTimer) clearInterval(crawlPollTimer);
+  if (digestBeatTimer) clearInterval(digestBeatTimer);
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleVisibilityPoll);
+  }
 });
 
 async function handleGoogleSignIn() {
-  await signInWithPopup(auth, googleProvider);
+  const result = await signInWithPopup(auth, googleProvider);
+  setGmailAccessTokenFromResult(result);
+  gmailConnected.value = Boolean(getGmailAccessToken());
+  void flushPendingDigestIfReady();
+}
+
+async function handleConnectGmail() {
+  await connectGmailAccess();
+  gmailConnected.value = Boolean(getGmailAccessToken());
+  await flushPendingDigestIfReady();
+  return gmailConnected.value;
 }
 
 async function handleSignOut() {
+  clearGmailAccessToken();
+  gmailConnected.value = false;
+  initialHydrationDone = false;
   await signOut(auth);
   overview.value = null;
   digestSchedule.value = null;
@@ -625,8 +904,8 @@ async function handleRunDigestNow(overrides) {
     digestSchedule.value = data.schedule;
   }
   await handleRecordEmailDispatch(
-    data.status || 'queued',
-    data.summary || data.providerMessage || 'Morning digest beat completed.'
+    data.status || 'sent',
+    data.providerMessage || data.summary || 'Morning digest email delivered.'
   );
   return data;
 }
@@ -675,6 +954,8 @@ async function handleClearAllResumeAndData() {
   fitHistory.value = [];
   overview.value = null;
   digestSchedule.value = null;
+  prefillFitTarget.value = null;
+  checkError.value = null;
 
   try {
     const catalogData = await fetchCatalogSnapshot();
@@ -1050,11 +1331,15 @@ function openFitCheckFor(targetName, category) {
           :notifications="notifications"
           :opportunities="enrichedOpportunities"
           :digest-schedule="digestSchedule"
+          :gmail-connected="gmailConnected"
+          :is-authenticated="Boolean(firebaseUser)"
+          :on-connect-gmail="handleConnectGmail"
           :on-mark-read="handleMarkNotifRead"
           :on-delete-notification="handleDeleteNotif"
           :on-record-email-dispatch="handleRecordEmailDispatch"
           :on-save-digest-schedule="handleSaveDigestSchedule"
           :on-run-digest-now="handleRunDigestNow"
+          @gmail-disconnected="gmailConnected = false"
           @browser-permission-changed="() => (statusBanner = 'Updated browser notification permission status.')"
         />
 

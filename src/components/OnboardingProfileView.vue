@@ -13,6 +13,7 @@ import {
   Upload,
   X,
 } from 'lucide-vue-next';
+import { formatReadableError } from '../lib/firebase.js';
 import { apiRequest } from '../utils/apiClient.js';
 import {
   getBrowserNotificationPermission,
@@ -287,7 +288,7 @@ async function handleConfirmClearData() {
     confirmClearOpen.value = false;
   } catch (err) {
     clearError.value =
-      err instanceof Error ? err.message : 'Unable to clear stored data right now.';
+      formatReadableError(err) || 'Unable to clear stored data right now.';
   } finally {
     clearingData.value = false;
   }

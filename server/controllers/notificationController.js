@@ -4,6 +4,7 @@ import { dailyDigestWorker } from '../jobs/digestCronWorker.js';
 export async function dispatchEmail(req, res) {
   try {
     const authUser = req.authUser;
+    const gmailAccessToken = req.header('x-gmail-access-token') || '';
     const body = req.body ?? {};
     const requestedEmail =
       typeof body.recipientEmail === 'string' ? body.recipientEmail.trim().toLowerCase().slice(0, 200) : '';
@@ -28,25 +29,37 @@ export async function dispatchEmail(req, res) {
           title: String(h?.title ?? '').slice(0, 200),
           organization: String(h?.organization ?? '').slice(0, 160),
           deadlineDate: String(h?.deadlineDate ?? '').slice(0, 40),
+          sourceUrl: String(h?.sourceUrl ?? '').slice(0, 500),
           matchScore: Math.max(0, Math.min(100, Number(h?.matchScore) || 0)),
         }))
       : [];
 
-    const result = await dispatchEmailWebhook({
-      recipientEmail,
-      studentName: authUser?.name || 'Student',
-      digestFrequency:
-        typeof body.digestFrequency === 'string' ? body.digestFrequency.slice(0, 24) : 'daily',
-      subject:
-        typeof body.subject === 'string'
-          ? body.subject.slice(0, 200)
-          : 'Golden Future — New Matched Opportunities',
-      summary:
-        typeof body.summary === 'string'
-          ? body.summary.slice(0, 800)
-          : 'Your latest matched opportunities and approaching deadlines.',
-      highlights,
-    });
+    const result = await dispatchEmailWebhook(
+      {
+        recipientEmail,
+        studentName: authUser?.name || 'Student',
+        digestFrequency:
+          typeof body.digestFrequency === 'string' ? body.digestFrequency.slice(0, 24) : 'daily',
+        subject:
+          typeof body.subject === 'string'
+            ? body.subject.slice(0, 200)
+            : 'Golden Future — New Matched Opportunities',
+        summary:
+          typeof body.summary === 'string'
+            ? body.summary.slice(0, 800)
+            : 'Your latest matched opportunities and approaching deadlines.',
+        highlights,
+      },
+      { gmailAccessToken }
+    );
+
+    if (result.status !== 'sent') {
+      res.status(result.status === 'auth_required' ? 401 : 400).json({
+        error: result.error || result.providerMessage,
+        code: result.status,
+      });
+      return;
+    }
 
     res.json(result);
   } catch (error) {
@@ -107,6 +120,7 @@ export function deleteDigestSchedule(req, res) {
 export async function runMorningDigestNow(req, res) {
   try {
     const authUser = req.authUser;
+    const gmailAccessToken = req.header('x-gmail-access-token') || '';
     const body = req.body ?? {};
     const requestedEmail =
       typeof body.recipientEmail === 'string' ? body.recipientEmail.trim().toLowerCase().slice(0, 200) : '';
@@ -126,9 +140,24 @@ export async function runMorningDigestNow(req, res) {
         studentName: authUser.name || 'Student',
       });
     }
-    const outcome = await dailyDigestWorker.runNowForStudent(authUser.uid, authUser.email);
+    const outcome = await dailyDigestWorker.runNowForStudent(authUser.uid, authUser.email, {
+      gmailAccessToken,
+    });
+
+    if (outcome.highlights.length > 0 && outcome.dispatchResult.status !== 'sent') {
+      res.status(outcome.dispatchResult.status === 'auth_required' ? 401 : 400).json({
+        error: outcome.dispatchResult.error || outcome.dispatchResult.providerMessage,
+        code: outcome.dispatchResult.status,
+        summary: outcome.summary,
+        highlights: outcome.highlights,
+        schedule: outcome.schedule,
+      });
+      return;
+    }
+
     res.json({
       status: outcome.dispatchResult.status,
+      provider: outcome.dispatchResult.provider,
       providerMessage: outcome.dispatchResult.providerMessage,
       summary: outcome.summary,
       highlights: outcome.highlights,
@@ -136,6 +165,29 @@ export async function runMorningDigestNow(req, res) {
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unable to run morning digest.';
+    res.status(500).json({ error: message });
+  }
+}
+
+export async function flushPendingDigest(req, res) {
+  try {
+    const authUser = req.authUser;
+    const gmailAccessToken = req.header('x-gmail-access-token') || '';
+    if (!gmailAccessToken) {
+      res.status(400).json({
+        error: 'Gmail token missing.',
+        code: 'auth_required',
+      });
+      return;
+    }
+    const result = await dailyDigestWorker.flushPendingAutoEmail(
+      authUser.uid,
+      authUser.email,
+      gmailAccessToken
+    );
+    res.json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unable to flush pending digest.';
     res.status(500).json({ error: message });
   }
 }

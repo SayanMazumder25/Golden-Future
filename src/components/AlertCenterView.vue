@@ -1,6 +1,7 @@
 <script setup>
 import { computed, ref, watch } from 'vue';
 import {
+  AlertCircle,
   Bell,
   CalendarClock,
   Check,
@@ -9,8 +10,10 @@ import {
   Mail,
   Play,
   Send,
+  ShieldCheck,
   Smartphone,
   Trash2,
+  X,
 } from 'lucide-vue-next';
 import { apiRequest } from '../utils/apiClient.js';
 import {
@@ -53,6 +56,18 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  gmailConnected: {
+    type: Boolean,
+    default: false,
+  },
+  isAuthenticated: {
+    type: Boolean,
+    default: false,
+  },
+  onConnectGmail: {
+    type: Function,
+    default: null,
+  },
   onMarkRead: {
     type: Function,
     required: true,
@@ -75,7 +90,7 @@ const props = defineProps({
   },
 });
 
-const emit = defineEmits(['browser-permission-changed']);
+const emit = defineEmits(['browser-permission-changed', 'gmail-disconnected']);
 
 const detectedTimeZone =
   typeof Intl !== 'undefined'
@@ -86,8 +101,11 @@ const filter = ref('all');
 const sendingEmail = ref(false);
 const savingSchedule = ref(false);
 const runningDigestNow = ref(false);
+const connectingGmail = ref(false);
 const dispatchBanner = ref(null);
 const dispatchError = ref(null);
+const needsGmailReauth = ref(false);
+const confirmDialog = ref(null);
 const browserPermission = ref(getBrowserNotificationPermission());
 
 const scheduleEnabled = ref(props.digestSchedule?.enabled ?? Boolean(props.profile.notifyEmail));
@@ -135,6 +153,17 @@ const filtered = computed(() =>
   })
 );
 
+const hasEmailRelayOrGmail = computed(
+  () => props.gmailConnected || Boolean(props.digestSchedule?.emailRelayConfigured)
+);
+
+function getEmailChannelLabel(notif) {
+  if (notif.emailStatus === 'sent') return 'Sent';
+  if (notif.emailStatus === 'queued') return 'Pending Gmail';
+  if (notif.emailStatus === 'failed' || notif.emailStatus === 'auth_required') return 'Needs Gmail';
+  return 'Skipped';
+}
+
 function getChannelDeliveryLabel(notif) {
   const parts = [];
   const channels = Array.isArray(notif.channels) ? notif.channels : [];
@@ -151,13 +180,7 @@ function getChannelDeliveryLabel(notif) {
     parts.push(`Browser/Phone: ${label}`);
   }
   if (channels.includes('email')) {
-    const label =
-      notif.emailStatus === 'sent'
-        ? 'Sent'
-        : notif.emailStatus === 'queued'
-        ? 'Queued'
-        : 'Skipped';
-    parts.push(`Email: ${label}`);
+    parts.push(`Email: ${getEmailChannelLabel(notif)}`);
   }
   return parts.join(' · ') || 'In-App Only';
 }
@@ -172,15 +195,78 @@ function parseHourMinute() {
   };
 }
 
-async function handleSaveSchedule() {
+function getAdHocHighlights() {
+  const threshold = Number(minFitScore.value) || 70;
+  return [...props.opportunities]
+    .filter(
+      (o) =>
+        (!openOnly.value || o.windowStatus !== 'Upcoming') &&
+        Number(o.matchScore || 0) >= threshold
+    )
+    .sort((a, b) => Number(b.matchScore || 0) - Number(a.matchScore || 0))
+    .slice(0, 6)
+    .map((o) => ({
+      title: o.title,
+      organization: o.organization,
+      deadlineDate: o.deadlineDate,
+      sourceUrl: o.sourceUrl,
+      matchScore: o.matchScore,
+    }));
+}
+
+async function handleAuthorizeGmail() {
+  if (!props.isAuthenticated) {
+    dispatchError.value = 'Sign in with your Google account at the top bar first.';
+    return false;
+  }
+  if (!props.onConnectGmail) return false;
+  connectingGmail.value = true;
+  dispatchError.value = null;
+  needsGmailReauth.value = false;
+  try {
+    const ok = await props.onConnectGmail();
+    if (ok) {
+      dispatchBanner.value = `Gmail delivery connected for ${props.profile.email}.`;
+    }
+    return ok;
+  } catch (err) {
+    dispatchError.value =
+      err instanceof Error ? err.message : 'Gmail authorization was cancelled or blocked.';
+    return false;
+  } finally {
+    connectingGmail.value = false;
+  }
+}
+
+function requestSaveSchedule() {
   if (!String(props.profile.email || '').trim() || !String(props.profile.email || '').includes('@')) {
     dispatchError.value = 'Add your student email on the Profile & Resume page first.';
     return;
   }
+  if (scheduleEnabled.value && !props.digestSchedule?.enabled) {
+    confirmDialog.value = {
+      type: 'schedule',
+      title: 'Enable Automated Daily Digest Emails',
+      recipientEmail: props.profile.email,
+      subject: `Daily ${scheduleTime.value} (${scheduleTimezone.value}) Qualified Matches Digest`,
+      detail: `Send matched opportunities (fit >= ${minFitScore.value}%) automatically each day at ${scheduleTime.value} (${scheduleTimezone.value}) plus instant alerts when 6-hour crawls find new matches.`,
+      confirmLabel: hasEmailRelayOrGmail.value ? 'Enable Schedule' : 'Connect Gmail & Enable',
+    };
+    return;
+  }
+  void executeSaveSchedule();
+}
+
+async function executeSaveSchedule() {
   savingSchedule.value = true;
   dispatchError.value = null;
   dispatchBanner.value = null;
+  needsGmailReauth.value = false;
   try {
+    if (scheduleEnabled.value && !hasEmailRelayOrGmail.value && props.onConnectGmail) {
+      const ok = await handleAuthorizeGmail();
+      if (!ok) return;
+    }
     const { hour, minute } = parseHourMinute();
     const saved = await props.onSaveDigestSchedule({
       enabled: scheduleEnabled.value,
@@ -200,15 +286,41 @@ async function handleSaveSchedule() {
   }
 }
 
-async function handleRunMorningDigest() {
+function requestRunMorningDigest() {
+  if (!props.isAuthenticated) {
+    dispatchError.value = 'Sign in with your Google account first to dispatch morning digest emails.';
+    return;
+  }
   if (!String(props.profile.email || '').trim() || !String(props.profile.email || '').includes('@')) {
     dispatchError.value = 'Add your student email on the Profile & Resume page first.';
     return;
   }
+  const threshold = Number(minFitScore.value) || 70;
+  const openMatched = props.opportunities.filter(
+    (o) =>
+      (!openOnly.value || o.windowStatus !== 'Upcoming') &&
+      Number(o.matchScore || 0) >= threshold
+  );
+  confirmDialog.value = {
+    type: 'morning',
+    title: 'Confirm Morning Digest Dispatch',
+    recipientEmail: props.profile.email,
+    subject: 'Golden Future — 06:00 AM Qualified Opportunities Digest',
+    detail: `Will evaluate your open track shortlist (currently ${openMatched.length} open matches >= ${threshold}%) and email the curated digest via Gmail to ${props.profile.email}.`,
+    confirmLabel: hasEmailRelayOrGmail.value ? 'Confirm & Dispatch Email' : 'Connect Gmail & Dispatch',
+  };
+}
+
+async function executeRunMorningDigest() {
   runningDigestNow.value = true;
   dispatchError.value = null;
   dispatchBanner.value = null;
+  needsGmailReauth.value = false;
   try {
+    if (!hasEmailRelayOrGmail.value && props.onConnectGmail) {
+      const ok = await handleAuthorizeGmail();
+      if (!ok) return;
+    }
     const { hour, minute } = parseHourMinute();
     const outcome = await props.onRunDigestNow({
       enabled: scheduleEnabled.value,
@@ -218,11 +330,92 @@ async function handleRunMorningDigest() {
       minFitScore: Number(minFitScore.value) || 70,
       openOnly: openOnly.value,
     });
-    dispatchBanner.value = outcome.summary || outcome.providerMessage || 'Morning digest beat completed.';
+    dispatchBanner.value = outcome.summary || outcome.providerMessage || 'Morning digest email dispatched.';
   } catch (err) {
+    if (err?.code === 'auth_required' || err?.code === 'not_configured') {
+      emit('gmail-disconnected');
+      needsGmailReauth.value = true;
+    }
     dispatchError.value = err instanceof Error ? err.message : 'Unable to run morning digest.';
   } finally {
     runningDigestNow.value = false;
+  }
+}
+
+function requestSendEmailDigest() {
+  if (!props.isAuthenticated) {
+    dispatchError.value = 'Sign in with your Google account first to send email digests.';
+    return;
+  }
+  if (!String(props.profile.email || '').trim() || !String(props.profile.email || '').includes('@')) {
+    dispatchError.value = 'Add your student email on the Profile & Resume page first.';
+    return;
+  }
+  const highlights = getAdHocHighlights();
+  confirmDialog.value = {
+    type: 'adhoc',
+    title: 'Confirm Ad-Hoc Email Digest',
+    recipientEmail: props.profile.email,
+    subject: 'Golden Future — Available Matched Deadlines Digest',
+    detail:
+      highlights.length > 0
+        ? `Includes top ${highlights.length} opportunities matching >= ${minFitScore.value}% (starting with ${highlights[0].organization} — ${highlights[0].matchScore}% fit).`
+        : `No openings currently meet >= ${minFitScore.value}%; will still send a clean status digest to ${props.profile.email}.`,
+    confirmLabel: hasEmailRelayOrGmail.value ? 'Confirm & Send Email' : 'Connect Gmail & Send',
+  };
+}
+
+async function executeSendEmailDigest() {
+  sendingEmail.value = true;
+  dispatchError.value = null;
+  dispatchBanner.value = null;
+  needsGmailReauth.value = false;
+
+  try {
+    if (!hasEmailRelayOrGmail.value && props.onConnectGmail) {
+      const ok = await handleAuthorizeGmail();
+      if (!ok) return;
+    }
+    const highlights = getAdHocHighlights();
+    const data = await apiRequest('/api/notifications/dispatch-email', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        recipientEmail: props.profile.email,
+        studentName: props.profile.name || 'Student',
+        digestFrequency: props.profile.emailDigestFrequency,
+        subject: 'Golden Future — Available Matched Deadlines Digest',
+        summary: `Top ${highlights.length} available opportunities matching >= ${minFitScore.value}% (${(props.profile.targetTracks || []).join(', ')}).`,
+        highlights,
+      }),
+    });
+
+    dispatchBanner.value = data.providerMessage || `Email digest sent to ${props.profile.email}.`;
+    await props.onRecordEmailDispatch(
+      data.status || 'sent',
+      data.providerMessage || `Email digest sent to ${props.profile.email}.`
+    );
+  } catch (err) {
+    if (err?.code === 'auth_required' || err?.code === 'not_configured') {
+      emit('gmail-disconnected');
+      needsGmailReauth.value = true;
+    }
+    dispatchError.value = err instanceof Error ? err.message : 'Unable to send email digest.';
+  } finally {
+    sendingEmail.value = false;
+  }
+}
+
+async function handleConfirmDialogSubmit() {
+  const action = confirmDialog.value;
+  confirmDialog.value = null;
+  if (!action) return;
+  if (action.type === 'adhoc') {
+    await executeSendEmailDigest();
+  } else if (action.type === 'morning') {
+    await executeRunMorningDigest();
+  } else if (action.type === 'schedule') {
+    await executeSaveSchedule();
   }
 }
 
@@ -259,52 +452,6 @@ async function handleTestBrowserPush() {
     dispatchError.value = 'Unable to trigger a device notification in this browser context.';
   }
 }
-
-async function handleSendEmailDigest() {
-  if (!String(props.profile.email || '').trim() || !String(props.profile.email || '').includes('@')) {
-    dispatchError.value = 'Add your student email on the Profile & Resume page first.';
-    return;
-  }
-  sendingEmail.value = true;
-  dispatchError.value = null;
-  dispatchBanner.value = null;
-
-  try {
-    const highlights = [...props.opportunities]
-      .filter((o) => o.windowStatus !== 'Upcoming' && o.matchScore >= (Number(minFitScore.value) || 70))
-      .sort((a, b) => b.matchScore - a.matchScore)
-      .slice(0, 6)
-      .map((o) => ({
-        title: o.title,
-        organization: o.organization,
-        deadlineDate: o.deadlineDate,
-        matchScore: o.matchScore,
-      }));
-
-    const data = await apiRequest('/api/notifications/dispatch-email', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        recipientEmail: props.profile.email,
-        studentName: props.profile.name || 'Student',
-        digestFrequency: props.profile.emailDigestFrequency,
-        subject: 'Golden Future — Available Matched Deadlines Digest',
-        summary: `Top ${highlights.length} available opportunities matching >= ${minFitScore.value}% (${(props.profile.targetTracks || []).join(', ')}).`,
-        highlights,
-      }),
-    });
-
-    dispatchBanner.value = data.providerMessage || 'Email digest processed.';
-    await props.onRecordEmailDispatch(
-      data.status,
-      data.providerMessage || 'Email digest processed.'
-    );
-  } catch (err) {
-    dispatchError.value = err instanceof Error ? err.message : 'Unable to send email digest.';
-  } finally {
-    sendingEmail.value = false;
-  }
-}
 </script>
 
 <template>
@@ -333,7 +480,7 @@ async function handleSendEmailDigest() {
           type="button"
           :disabled="sendingEmail"
           class="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 disabled:opacity-60 transition-colors whitespace-nowrap"
-          @click="handleSendEmailDigest"
+          @click="requestSendEmailDigest"
         >
           <Loader2 v-if="sendingEmail" class="w-3.5 h-3.5 animate-spin" />
           <Send v-else class="w-3.5 h-3.5" />
@@ -355,7 +502,7 @@ async function handleSendEmailDigest() {
           </span>
         </div>
         <p class="text-xs text-slate-500">
-          {{ unreadCount }} unread alert{{ unreadCount === 1 ? '' : 's' }} in feed
+          {{ unreadCount }} unread alert{{ unreadCount === 1 ? '' : 's' }} in feed · 6h auto-crawl alerts on
         </p>
       </div>
 
@@ -378,20 +525,66 @@ async function handleSendEmailDigest() {
         </p>
       </div>
 
-      <div class="bg-white border border-slate-200 rounded-xl p-4 space-y-1">
-        <div class="flex items-center justify-between">
+      <div class="bg-white border border-slate-200 rounded-xl p-4 space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
           <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
             <Mail class="w-3.5 h-3.5 text-indigo-600" />
-            Morning Cron Beat
+            Email &amp; Morning Cron
           </span>
-          <span class="text-xs font-mono text-emerald-700">
-            {{ digestSchedule?.enabled ? `${scheduleTime} Daily` : 'Paused' }}
+          <span
+            :class="[
+              'text-xs font-mono',
+              gmailConnected || digestSchedule?.emailRelayConfigured
+                ? 'text-emerald-700'
+                : 'text-amber-700',
+            ]"
+          >
+            {{
+              gmailConnected
+                ? 'Gmail Connected'
+                : digestSchedule?.emailRelayConfigured
+                ? 'Relay Active'
+                : 'Authorize Gmail'
+            }}
           </span>
         </div>
-        <p class="text-xs text-slate-500 truncate">
-          {{ profile.email || 'Add student email on Profile page' }}
+        <div class="flex items-center justify-between gap-2">
+          <p class="text-xs text-slate-500 truncate">
+            {{ profile.email || 'Add student email on Profile page' }}
+          </p>
+          <button
+            v-if="isAuthenticated && !gmailConnected && !digestSchedule?.emailRelayConfigured"
+            type="button"
+            :disabled="connectingGmail"
+            class="text-xs font-semibold text-indigo-700 hover:text-indigo-800 whitespace-nowrap shrink-0"
+            @click="handleAuthorizeGmail"
+          >
+            {{ connectingGmail ? 'Connecting...' : 'Connect Gmail' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div
+      v-if="digestSchedule?.pendingAutoEmail && !gmailConnected"
+      class="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm text-amber-900"
+    >
+      <div class="flex items-start gap-2.5 min-w-0">
+        <AlertCircle class="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+        <p class="text-xs sm:text-sm break-words">
+          Your scheduled digest shortlist for <span class="font-medium">{{ profile.email }}</span> is ready. Connect Gmail once in this session to deliver it now.
         </p>
       </div>
+      <button
+        type="button"
+        :disabled="connectingGmail"
+        class="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-amber-700 rounded-lg hover:bg-amber-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+        @click="handleAuthorizeGmail"
+      >
+        <Loader2 v-if="connectingGmail" class="w-3.5 h-3.5 animate-spin" />
+        <Mail v-else class="w-3.5 h-3.5" />
+        Connect &amp; Deliver via Gmail
+      </button>
     </div>
 
     <div
@@ -402,9 +595,19 @@ async function handleSendEmailDigest() {
     </div>
     <div
       v-if="dispatchError"
-      class="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 break-words"
+      class="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm text-rose-800"
     >
-      {{ dispatchError }}
+      <span class="break-words min-w-0">{{ dispatchError }}</span>
+      <button
+        v-if="needsGmailReauth && isAuthenticated"
+        type="button"
+        :disabled="connectingGmail"
+        class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-rose-900 bg-white border border-rose-300 rounded-lg hover:bg-rose-100 whitespace-nowrap shrink-0 self-start sm:self-auto"
+        @click="handleAuthorizeGmail"
+      >
+        <Mail class="w-3.5 h-3.5" />
+        Authorize Gmail
+      </button>
     </div>
 
     <!-- Automated Daily 06:00 AM Cron / Beat Scheduler -->
@@ -514,7 +717,7 @@ async function handleSendEmailDigest() {
             type="button"
             :disabled="savingSchedule"
             class="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60 transition-colors whitespace-nowrap"
-            @click="handleSaveSchedule"
+            @click="requestSaveSchedule"
           >
             <Loader2 v-if="savingSchedule" class="w-3.5 h-3.5 animate-spin" />
             Save 06:00 AM Schedule
@@ -523,7 +726,7 @@ async function handleSendEmailDigest() {
             type="button"
             :disabled="runningDigestNow"
             class="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 disabled:opacity-60 transition-colors whitespace-nowrap"
-            @click="handleRunMorningDigest"
+            @click="requestRunMorningDigest"
           >
             <Loader2 v-if="runningDigestNow" class="w-3.5 h-3.5 animate-spin" />
             <Play v-else class="w-3.5 h-3.5" />
@@ -542,7 +745,13 @@ async function handleSendEmailDigest() {
             Latest Morning Digest Shortlist ({{ digestSchedule.lastHighlights.length }} open matches &ge; {{ minFitScore }}%)
           </h3>
           <span class="text-xs text-slate-500">
-            {{ digestSchedule.emailRelayConfigured ? 'Email relay active' : 'In-App Ready · Set EMAIL_DISPATCH_WEBHOOK_URL for external email delivery' }}
+            {{
+              gmailConnected
+                ? 'Gmail delivery active'
+                : digestSchedule.emailRelayConfigured
+                ? 'Server email relay active'
+                : 'Connect Gmail above or set RESEND_API_KEY / EMAIL_DISPATCH_WEBHOOK_URL'
+            }}
           </span>
         </div>
 
@@ -678,10 +887,71 @@ async function handleSendEmailDigest() {
         <div class="bg-white border border-slate-200 rounded-lg p-3 min-w-0">
           <span class="font-semibold text-slate-900 break-all sm:break-normal">POST /api/notifications/dispatch-email</span>
           <p class="font-sans text-slate-500 mt-1">
-            Relays structured digests to <code class="font-mono">EMAIL_DISPATCH_WEBHOOK_URL</code>.
+            Delivers via Gmail API (<code class="font-mono">gmail.send</code>), <code class="font-mono">RESEND_API_KEY</code>, or webhook.
           </p>
         </div>
       </div>
     </section>
+
+    <!-- Explicit Gmail / Digest Confirmation Dialog -->
+    <div
+      v-if="confirmDialog"
+      class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/50 backdrop-blur-[1px]"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="email-confirm-title"
+    >
+      <div class="w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-xl p-5 sm:p-6 space-y-4">
+        <div class="flex items-start justify-between gap-3">
+          <div class="flex items-center gap-2">
+            <ShieldCheck class="w-5 h-5 text-indigo-600 shrink-0" />
+            <h3 id="email-confirm-title" class="font-display text-base font-semibold text-slate-900">
+              {{ confirmDialog.title }}
+            </h3>
+          </div>
+          <button
+            type="button"
+            aria-label="Close confirmation dialog"
+            class="text-slate-400 hover:text-slate-700 p-1 rounded"
+            @click="confirmDialog = null"
+          >
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+
+        <div class="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-2 text-xs">
+          <div>
+            <span class="text-slate-500 block">Recipient</span>
+            <span class="font-mono font-medium text-slate-900 break-all">{{ confirmDialog.recipientEmail }}</span>
+          </div>
+          <div>
+            <span class="text-slate-500 block">Subject</span>
+            <span class="font-medium text-slate-900 break-words">{{ confirmDialog.subject }}</span>
+          </div>
+          <div>
+            <span class="text-slate-500 block">Summary</span>
+            <p class="text-slate-700 leading-relaxed">{{ confirmDialog.detail }}</p>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-end gap-2.5 pt-1">
+          <button
+            type="button"
+            class="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+            @click="confirmDialog = null"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-indigo-600 rounded-lg hover:bg-indigo-700"
+            @click="handleConfirmDialogSubmit"
+          >
+            <Send class="w-3.5 h-3.5" />
+            {{ confirmDialog.confirmLabel }}
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>

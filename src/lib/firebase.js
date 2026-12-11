@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup } from 'firebase/auth';
 import {
   doc,
   getDocFromServer,
@@ -7,6 +7,8 @@ import {
   initializeFirestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+
+export const SCOPES = ['https://www.googleapis.com/auth/gmail.send'];
 
 const app = initializeApp(firebaseConfig);
 
@@ -27,7 +29,60 @@ function createFirestoreInstance() {
 export const db = createFirestoreInstance();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+for (const scope of SCOPES) {
+  googleProvider.addScope(scope);
+}
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+// Strict in-memory cache for Gmail OAuth access token (never written to localStorage/sessionStorage)
+let cachedGmailAccessToken = null;
+let cachedGmailTokenExpiresAt = 0;
+
+onAuthStateChanged(auth, (user) => {
+  if (!user) {
+    cachedGmailAccessToken = null;
+    cachedGmailTokenExpiresAt = 0;
+  }
+});
+
+export function setGmailAccessTokenFromResult(result) {
+  try {
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    if (credential?.accessToken) {
+      cachedGmailAccessToken = credential.accessToken;
+      // Google OAuth access tokens typically live 3600s; refresh slightly before expiry
+      cachedGmailTokenExpiresAt = Date.now() + 50 * 60 * 1000;
+      return cachedGmailAccessToken;
+    }
+  } catch {
+    // Ignore credential parse errors
+  }
+  return null;
+}
+
+export function getGmailAccessToken() {
+  if (!cachedGmailAccessToken) return null;
+  if (Date.now() >= cachedGmailTokenExpiresAt) {
+    cachedGmailAccessToken = null;
+    cachedGmailTokenExpiresAt = 0;
+    return null;
+  }
+  return cachedGmailAccessToken;
+}
+
+export function clearGmailAccessToken() {
+  cachedGmailAccessToken = null;
+  cachedGmailTokenExpiresAt = 0;
+}
+
+export async function connectGmailAccess() {
+  const result = await signInWithPopup(auth, googleProvider);
+  const token = setGmailAccessTokenFromResult(result);
+  if (!token) {
+    throw new Error('Google sign-in completed, but Gmail sending permission was not granted.');
+  }
+  return { user: result.user, accessToken: token };
+}
 
 export const OperationType = Object.freeze({
   CREATE: 'create',

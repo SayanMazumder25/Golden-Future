@@ -260,8 +260,12 @@ async function fetchAshbyBoard(cfg) {
 let liveBoardsCache = null;
 const LIVE_BOARDS_TTL_MS = 30 * 60 * 1000;
 
-export async function fetchLiveOpenOpportunities() {
-  if (liveBoardsCache && Date.now() - liveBoardsCache.ts < LIVE_BOARDS_TTL_MS) {
+export async function fetchLiveOpenOpportunities(forceRefresh = false) {
+  if (
+    !forceRefresh &&
+    liveBoardsCache &&
+    Date.now() - liveBoardsCache.ts < LIVE_BOARDS_TTL_MS
+  ) {
     return liveBoardsCache.items;
   }
 
@@ -285,12 +289,12 @@ export function isNotExpiredForCurrentDate(deadlineDate) {
   return deadlineDate >= todayIso;
 }
 
-export async function refreshAndVerifyCatalog(curatedItems) {
+export async function refreshAndVerifyCatalog(curatedItems, { forceRefresh = false } = {}) {
   const activeCurated = curatedItems.filter((item) =>
     isNotExpiredForCurrentDate(item.deadlineDate)
   );
 
-  const liveRoles = await fetchLiveOpenOpportunities();
+  const liveRoles = await fetchLiveOpenOpportunities(forceRefresh);
   const verifiedCurated = [];
   const verifiedNow = new Date().toISOString();
 

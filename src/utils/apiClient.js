@@ -44,7 +44,10 @@ export async function apiRequest(url, options = {}) {
 
   if (!response.ok) {
     if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
-      throw new Error(parsed.error);
+      const err = new Error(parsed.error);
+      if (parsed.code) err.code = parsed.code;
+      if (parsed.schedule) err.schedule = parsed.schedule;
+      throw err;
     }
     if (response.status === 413) {
       throw new Error(

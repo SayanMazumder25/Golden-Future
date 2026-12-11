@@ -12,10 +12,12 @@ export function getHealth(_req, res) {
   res.json({ ok: true, schedule: radarCrawlWorker.getScheduleStatus() });
 }
 
-export async function getRadarCatalog(_req, res) {
+export async function getRadarCatalog(req, res) {
+  const since = typeof req.query.since === 'string' ? req.query.since : '';
   const opportunities = await radarCrawlWorker.syncLiveCatalog();
   res.json({
     opportunities,
+    recentDiscoveries: radarCrawlWorker.getRecentDiscoveries(since),
     schedule: radarCrawlWorker.getScheduleStatus(),
   });
 }

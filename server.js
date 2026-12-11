@@ -8,6 +8,7 @@ import { runFitCheck } from './server/controllers/fitCheckController.js';
 import {
   deleteDigestSchedule,
   dispatchEmail,
+  flushPendingDigest,
   getDigestSchedule,
   runMorningDigestNow,
   saveDigestSchedule,
@@ -107,6 +108,7 @@ async function startServer() {
   app.post('/api/notifications/digest-schedule', requireFirebaseAuth, saveDigestSchedule);
   app.delete('/api/notifications/digest-schedule', requireFirebaseAuth, deleteDigestSchedule);
   app.post('/api/notifications/run-digest-now', requireFirebaseAuth, runMorningDigestNow);
+  app.post('/api/notifications/flush-pending-digest', requireFirebaseAuth, flushPendingDigest);
 
   // Protected Background Cron / Worker Routes
   app.post('/api/workers/scheduled-crawl', requireCronOrFirebaseAuth, triggerScheduledCrawl);

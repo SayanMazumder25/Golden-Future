@@ -196,6 +196,9 @@ class DailyDigestCronWorker {
 
   start() {
     if (this.timer) return;
+    radarCrawlWorker.onNewDiscoveries((items) => {
+      void this.handleCrawlDiscoveries(items);
+    });
     this.timer = setInterval(() => {
       void this.beatTick();
     }, BEAT_INTERVAL_MS);
@@ -326,6 +329,9 @@ class DailyDigestCronWorker {
   getStatus(studentId, recipientEmail) {
     const key = this.resolveStudentKey(studentId, recipientEmail);
     const sub = key ? this.subscriptions.get(key) : null;
+    const relayConfigured = Boolean(
+      process.env.EMAIL_DISPATCH_WEBHOOK_URL?.trim() || process.env.RESEND_API_KEY?.trim()
+    );
     if (!sub) {
       return {
         configured: false,
@@ -337,7 +343,8 @@ class DailyDigestCronWorker {
         minFitScore: 70,
         openOnly: true,
         nextRunDescription: 'Today / Tomorrow at 06:00 (once profile email is synced)',
-        emailRelayConfigured: Boolean(process.env.EMAIL_DISPATCH_WEBHOOK_URL?.trim()),
+        emailRelayConfigured: relayConfigured,
+        pendingAutoEmail: false,
         lastRunAt: null,
         lastStatus: null,
         lastMessage: '',
@@ -349,6 +356,9 @@ class DailyDigestCronWorker {
   }
 
   toPublicStatus(sub) {
+    const relayConfigured = Boolean(
+      process.env.EMAIL_DISPATCH_WEBHOOK_URL?.trim() || process.env.RESEND_API_KEY?.trim()
+    );
     return {
       configured: true,
       enabled: Boolean(sub.enabled),
@@ -360,7 +370,8 @@ class DailyDigestCronWorker {
       minFitScore: sub.minFitScore,
       openOnly: Boolean(sub.openOnly),
       nextRunDescription: computeNextRunDescription(sub),
-      emailRelayConfigured: Boolean(process.env.EMAIL_DISPATCH_WEBHOOK_URL?.trim()),
+      emailRelayConfigured: relayConfigured,
+      pendingAutoEmail: Boolean(sub.pendingAutoEmail),
       lastRunAt: sub.lastRunAt,
       lastRunDate: sub.lastRunDate,
       lastStatus: sub.lastStatus,
@@ -370,7 +381,7 @@ class DailyDigestCronWorker {
     };
   }
 
-  async curateAndDispatchForSubscription(sub, trigger = 'cron_beat') {
+  async curateAndDispatchForSubscription(sub, trigger = 'cron_beat', options = {}) {
     const catalog = await radarCrawlWorker.syncLiveCatalog();
     const tracks = sanitizeTrackList(sub.profile?.targetTracks);
 
@@ -442,31 +453,41 @@ class DailyDigestCronWorker {
     };
 
     if (highlights.length > 0 && sub.recipientEmail && sub.recipientEmail.includes('@')) {
-      dispatchResult = await dispatchEmailWebhook({
-        recipientEmail: sub.recipientEmail,
-        studentName: 'Student',
-        digestFrequency: 'daily_0600_cron',
-        subject: `Golden Future — ${formatTimeHHMM(sub.hour, sub.minute)} AM Available Matches (${highlights.length})`,
-        summary,
-        highlights: highlights.map((h) => ({
-          title: h.title,
-          organization: h.organization,
-          category: h.category,
-          location: h.location,
-          windowStatus: h.windowStatus,
-          deadlineDate: h.deadlineDate,
-          matchScore: h.matchScore,
-          sourceUrl: h.sourceUrl,
-        })),
-      });
+      dispatchResult = await dispatchEmailWebhook(
+        {
+          recipientEmail: sub.recipientEmail,
+          studentName: 'Student',
+          digestFrequency: 'daily_0600_cron',
+          subject: `Golden Future — ${formatTimeHHMM(sub.hour, sub.minute)} AM Available Matches (${highlights.length})`,
+          summary,
+          highlights: highlights.map((h) => ({
+            opportunityId: h.opportunityId,
+            title: h.title,
+            organization: h.organization,
+            category: h.category,
+            location: h.location,
+            windowStatus: h.windowStatus,
+            deadlineDate: h.deadlineDate,
+            matchScore: h.matchScore,
+            sourceUrl: h.sourceUrl,
+          })),
+        },
+        { gmailAccessToken: options.gmailAccessToken }
+      );
     }
 
     const now = new Date();
     const nowParts = getLocalClockParts(now, sub.timezone);
+    const effectiveStatus =
+      highlights.length > 0 && dispatchResult.status !== 'sent'
+        ? 'pending_gmail_send'
+        : dispatchResult.status;
+
     sub.lastRunDate = nowParts.dateKey;
     sub.lastRunAt = now.toISOString();
-    sub.lastStatus = dispatchResult.status;
-    sub.lastMessage = dispatchResult.providerMessage;
+    sub.lastStatus = effectiveStatus;
+    sub.pendingAutoEmail = highlights.length > 0 && dispatchResult.status !== 'sent';
+    sub.lastMessage = dispatchResult.providerMessage || dispatchResult.error || summary;
     sub.lastHighlights = highlights;
     sub.allowSameDayCatchUp = true;
     sub.history = [
@@ -474,7 +495,7 @@ class DailyDigestCronWorker {
         runAt: sub.lastRunAt,
         dateKey: nowParts.dateKey,
         trigger,
-        status: dispatchResult.status,
+        status: effectiveStatus,
         matchCount: highlights.length,
         summary,
       },
@@ -485,20 +506,150 @@ class DailyDigestCronWorker {
     this.subscriptions.set(sub.studentKey, sub);
     this.saveState();
     return {
-      dispatchResult,
+      dispatchResult: {
+        ...dispatchResult,
+        status: dispatchResult.status,
+      },
       summary,
       highlights,
       schedule: this.toPublicStatus(sub),
     };
   }
 
-  async runNowForStudent(studentId, recipientEmail) {
+  async flushPendingAutoEmail(studentId, recipientEmail, gmailAccessToken) {
+    const key = this.resolveStudentKey(studentId, recipientEmail);
+    const sub = key ? this.subscriptions.get(key) : null;
+    if (!sub || !sub.enabled || !sub.pendingAutoEmail) {
+      return { flushed: false, schedule: sub ? this.toPublicStatus(sub) : null };
+    }
+    const highlights = Array.isArray(sub.lastHighlights) ? sub.lastHighlights : [];
+    if (highlights.length === 0) {
+      sub.pendingAutoEmail = false;
+      this.subscriptions.set(sub.studentKey, sub);
+      this.saveState();
+      return { flushed: false, schedule: this.toPublicStatus(sub) };
+    }
+
+    const summary = `Automated Digest Delivery: ${highlights.length} available opportunities matching >= ${sub.minFitScore}% fit.`;
+    const dispatchResult = await dispatchEmailWebhook(
+      {
+        recipientEmail: sub.recipientEmail,
+        studentName: 'Student',
+        digestFrequency: 'daily_0600_cron',
+        subject: `Golden Future — ${formatTimeHHMM(sub.hour, sub.minute)} AM Available Matches (${highlights.length})`,
+        summary,
+        highlights,
+      },
+      { gmailAccessToken }
+    );
+
+    if (dispatchResult.status === 'sent') {
+      sub.pendingAutoEmail = false;
+      sub.lastStatus = 'sent';
+      sub.lastMessage = dispatchResult.providerMessage;
+      sub.updatedAt = new Date().toISOString();
+      this.subscriptions.set(sub.studentKey, sub);
+      this.saveState();
+      return {
+        flushed: true,
+        dispatchResult,
+        summary,
+        highlights,
+        schedule: this.toPublicStatus(sub),
+      };
+    }
+
+    return {
+      flushed: false,
+      dispatchResult,
+      schedule: this.toPublicStatus(sub),
+    };
+  }
+
+  async handleCrawlDiscoveries(newItems) {
+    if (!Array.isArray(newItems) || newItems.length === 0) return;
+    for (const sub of this.subscriptions.values()) {
+      if (!sub.enabled || !sub.recipientEmail) continue;
+      const tracks = sanitizeTrackList(sub.profile?.targetTracks);
+      const relevant = newItems.filter(
+        (item) => tracks.includes(item.category) && item.windowStatus !== 'Upcoming'
+      );
+      if (relevant.length === 0) continue;
+
+      let scored = relevant.map((opp) => ({
+        opportunityId: opp.opportunityId,
+        title: opp.title,
+        organization: opp.organization,
+        category: opp.category,
+        location: opp.location,
+        deadlineDate: opp.deadlineDate,
+        windowStatus: opp.windowStatus,
+        sourceUrl: opp.sourceUrl,
+        matchScore: 72,
+        matchExplanation: opp.description,
+      }));
+
+      if (process.env.GEMINI_API_KEY && (sub.profile?.skills?.length ?? 0) > 0) {
+        try {
+          const fresh = await scoreOpportunitiesWithGemini(sub.profile, relevant);
+          const map = new Map(fresh.map((s) => [s.opportunityId, s]));
+          scored = relevant.map((opp) => {
+            const hit = map.get(opp.opportunityId);
+            return {
+              opportunityId: opp.opportunityId,
+              title: opp.title,
+              organization: opp.organization,
+              category: opp.category,
+              location: opp.location,
+              deadlineDate: opp.deadlineDate,
+              windowStatus: opp.windowStatus,
+              sourceUrl: opp.sourceUrl,
+              matchScore: hit ? Number(hit.matchScore) || 0 : 72,
+              matchExplanation: hit?.matchExplanation || opp.description,
+            };
+          });
+        } catch {
+          // Keep fallback match score so 6h crawl notification never drops
+        }
+      }
+
+      const qualified = scored.filter((item) => item.matchScore >= sub.minFitScore);
+      if (qualified.length === 0) continue;
+
+      const summary = `6-Hour Crawl Alert: ${qualified.length} newly discovered opportunity match${qualified.length === 1 ? '' : 'es'} surfaced for your profile.`;
+      const dispatchResult = await dispatchEmailWebhook({
+        recipientEmail: sub.recipientEmail,
+        studentName: 'Student',
+        digestFrequency: 'crawl_6h_discovery',
+        subject: `Golden Future — ${qualified.length} New Opportunities Found`,
+        summary,
+        highlights: qualified.slice(0, 8),
+      });
+
+      const merged = [
+        ...qualified,
+        ...(sub.lastHighlights || []).filter(
+          (prev) => !qualified.some((q) => q.opportunityId === prev.opportunityId)
+        ),
+      ].slice(0, 10);
+
+      sub.lastHighlights = merged;
+      sub.pendingAutoEmail = dispatchResult.status !== 'sent';
+      sub.lastStatus = dispatchResult.status === 'sent' ? 'sent' : 'pending_gmail_send';
+      sub.lastMessage = dispatchResult.providerMessage || summary;
+      sub.updatedAt = new Date().toISOString();
+      this.subscriptions.set(sub.studentKey, sub);
+      this.saveState();
+    }
+  }
+
+  async runNowForStudent(studentId, recipientEmail, options = {}) {
     const key = this.resolveStudentKey(studentId, recipientEmail);
     const sub = key ? this.subscriptions.get(key) : null;
     if (!sub) {
       throw new Error('Save your profile & email notification preferences first so the 06:00 AM digest knows your resume.');
     }
-    return this.curateAndDispatchForSubscription(sub, 'manual_run');
+    return this.curateAndDispatchForSubscription(sub, 'manual_run', options);
   }
 
   async runDueSubscriptions(forceAll = false) {

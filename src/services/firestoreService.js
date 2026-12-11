@@ -253,8 +253,12 @@ export async function createNotification(uid, notifId, data) {
       category: String(data.category ?? 'Golden Future').slice(0, 40),
       read: Boolean(data.read),
       channels: Array.isArray(data.channels) ? data.channels.slice(0, 5) : ['in_app'],
-      emailStatus: data.emailStatus,
-      browserStatus: data.browserStatus,
+      emailStatus: ['sent', 'queued', 'skipped', 'not_requested'].includes(data.emailStatus)
+        ? data.emailStatus
+        : 'skipped',
+      browserStatus: ['delivered', 'unsupported', 'permission_needed', 'skipped'].includes(data.browserStatus)
+        ? data.browserStatus
+        : 'skipped',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -341,7 +345,9 @@ export async function clearStudentResumeAndData(uid, fallbackName, fallbackEmail
     const subcollections = ['trackedOpportunities', 'notifications', 'fitChecks'];
     for (const subName of subcollections) {
       const colRef = collection(db, 'students', uid, subName);
-      const snap = await getDocs(query(colRef, limit(250)));
+      const snap = await getDocs(
+        query(colRef, where('studentId', '==', uid), limit(250))
+      );
       if (!snap.empty) {
         const refs = snap.docs.map((d) => d.ref);
         for (let i = 0; i < refs.length; i += 200) {
@@ -354,12 +360,19 @@ export async function clearStudentResumeAndData(uid, fallbackName, fallbackEmail
       }
     }
 
+    const safeName = (String(fallbackName || 'Student').trim() || 'Student').slice(0, 120);
+    const rawEmail = String(fallbackEmail || '').trim();
+    const safeEmail = (rawEmail.includes('@') && rawEmail.length >= 3
+      ? rawEmail
+      : 'student@example.edu'
+    ).slice(0, 200);
+
     const studentRef = doc(db, 'students', uid);
     const snap = await getDoc(studentRef);
     if (snap.exists()) {
       await updateDoc(studentRef, {
-        name: (String(fallbackName || 'Student').trim() || 'Student').slice(0, 120),
-        email: (String(fallbackEmail || 'student@example.edu').trim() || 'student@example.edu').slice(0, 200),
+        name: safeName,
+        email: safeEmail,
         degreeYear: '',
         university: '',
         gpa: '',

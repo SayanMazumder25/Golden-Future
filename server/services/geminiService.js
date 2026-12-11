@@ -6,8 +6,9 @@ import {
   inferEligibilityRequirements,
 } from '../models/opportunityCatalog.js';
 
-const PRIMARY_GEMINI_MODEL = 'gemini-3.5-flash-lite';
-const FAILOVER_GEMINI_MODEL = 'gemini-4-hydrogen';
+const PRIMARY_GEMINI_MODEL = 'gemini-3.1-flash-lite';
+const SECONDARY_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const TERTIARY_GEMINI_MODEL = 'gemini-4-hydrogen';
 
 const scoreCache = new Map();
 const SCORE_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -53,9 +54,10 @@ export function toHumanAiError(error) {
     lower.includes('unavailable') ||
     lower.includes('high demand') ||
     lower.includes('overloaded') ||
-    lower.includes('temporarily busy')
+    lower.includes('temporarily busy') ||
+    lower.includes('timed out')
   ) {
-    return 'All AI engines (Gemini 3.5 and backup Gemini 4 Hydrogen) are experiencing heavy traffic right now. Please wait a few seconds and try again.';
+    return 'All AI engines (Gemini 3.1 Flash Lite and backup models) are experiencing heavy traffic right now. Please wait a few seconds and try again.';
   }
   if (statusCode === 429 || lower.includes('resource_exhausted') || lower.includes('quota')) {
     return 'The AI request quota was reached for the moment. Please wait a brief moment and try again.';
@@ -88,6 +90,7 @@ function isTransientAiError(err) {
     msg.includes('resource_exhausted') ||
     msg.includes('rate limit') ||
     msg.includes('timeout') ||
+    msg.includes('timed out') ||
     msg.includes('deadline exceeded') ||
     msg.includes('econnreset') ||
     msg.includes('etimedout') ||
@@ -96,7 +99,7 @@ function isTransientAiError(err) {
 }
 
 function getThinkingConfigForModel(model, depth = 'minimal') {
-  if (model === 'gemini-4-hydrogen') {
+  if (model === TERTIARY_GEMINI_MODEL) {
     return { thinkingLevel: ThinkingLevel.LOW };
   }
   return {
@@ -104,20 +107,42 @@ function getThinkingConfigForModel(model, depth = 'minimal') {
   };
 }
 
+function withAttemptTimeout(promise, timeoutMs, model) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`Model ${model} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 async function generateContentWithFailover(
   ai,
-  { contents, systemInstruction, responseSchema, depth = 'minimal', modelPreference }
+  {
+    contents,
+    systemInstruction,
+    responseSchema,
+    depth = 'minimal',
+    modelPreference,
+    timeoutMs = 16000,
+  }
 ) {
-  const candidateModels =
-    modelPreference === FAILOVER_GEMINI_MODEL
-      ? [FAILOVER_GEMINI_MODEL, PRIMARY_GEMINI_MODEL]
-      : [PRIMARY_GEMINI_MODEL, FAILOVER_GEMINI_MODEL];
+  const defaultOrder = [PRIMARY_GEMINI_MODEL, SECONDARY_GEMINI_MODEL, TERTIARY_GEMINI_MODEL];
+  const candidateModels = modelPreference
+    ? [modelPreference, ...defaultOrder.filter((m) => m !== modelPreference)]
+    : defaultOrder;
 
   let lastError;
 
   for (let mIdx = 0; mIdx < candidateModels.length; mIdx += 1) {
     const model = candidateModels[mIdx];
-    const maxAttemptsForModel = 2;
+    // Retry primary once only on quick transient error; move immediately across backup models on timeout
+    const maxAttemptsForModel = mIdx === 0 ? 2 : 1;
 
     for (let attempt = 1; attempt <= maxAttemptsForModel; attempt += 1) {
       try {
@@ -125,13 +150,18 @@ async function generateContentWithFailover(
           systemInstruction,
           responseMimeType: 'application/json',
           responseSchema,
+          seed: 42,
           thinkingConfig: getThinkingConfigForModel(model, depth),
         };
-        const response = await ai.models.generateContent({
-          model,
-          contents,
-          config,
-        });
+        const response = await withAttemptTimeout(
+          ai.models.generateContent({
+            model,
+            contents,
+            config,
+          }),
+          timeoutMs,
+          model
+        );
         return response;
       } catch (err) {
         lastError = err;
@@ -139,13 +169,18 @@ async function generateContentWithFailover(
         if (!transient) {
           throw new Error(toHumanAiError(err));
         }
+        const timedOut = String(err?.message || '').toLowerCase().includes('timed out');
+        if (timedOut) {
+          // Do not retry a stalled model — fail over immediately to the lighter/less busy backup
+          break;
+        }
         const hasMoreAttemptsHere = attempt < maxAttemptsForModel;
         const hasBackupModel = mIdx < candidateModels.length - 1;
         if (!hasMoreAttemptsHere && !hasBackupModel) {
           break;
         }
-        const jitterMs = Math.floor(Math.random() * 300);
-        const delayMs = hasMoreAttemptsHere ? 900 * attempt + jitterMs : 350 + jitterMs;
+        const jitterMs = Math.floor(Math.random() * 250);
+        const delayMs = hasMoreAttemptsHere ? 700 * attempt + jitterMs : 250 + jitterMs;
         await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
     }
@@ -388,6 +423,17 @@ function sanitizeEligibilityStatus(rawStatus, hardScore) {
   return 'Eligibility Gap';
 }
 
+function calibrateTrackScore(category, rawScore, hardScore, softScore, eligibilityStatus) {
+  const hardWeight = category === "Master's" ? 0.5 : category === 'Internship' ? 0.4 : 0.45;
+  const weighted = hardWeight * hardScore + (1 - hardWeight) * softScore;
+  const boundedRaw = Math.max(0, Math.min(100, Number(rawScore) || weighted));
+  let calibrated = Math.round(0.6 * boundedRaw + 0.4 * weighted);
+  if (eligibilityStatus === 'Eligibility Gap') {
+    calibrated = Math.min(calibrated, 54);
+  }
+  return Math.max(0, Math.min(100, calibrated));
+}
+
 async function scoreBatchWithGemini(ai, profile, opportunities) {
   const responseSchema = {
     type: Type.ARRAY,
@@ -494,6 +540,7 @@ async function scoreBatchWithGemini(ai, profile, opportunities) {
       'Always explain WHY the score is what it is in matchExplanation and note what must be verified in eligibilityNotes.',
     responseSchema,
     depth: 'minimal',
+    timeoutMs: 24000,
   });
 
   const rawJson = (response.text ?? '[]').trim();
@@ -518,16 +565,23 @@ async function scoreBatchWithGemini(ai, profile, opportunities) {
         missingSkills: opp.requiredSkills.slice(0, 4),
       };
     }
-    const matchScore = Math.max(0, Math.min(100, Math.round(Number(hit.matchScore) || 0)));
+    const rawMatchScore = Math.max(0, Math.min(100, Math.round(Number(hit.matchScore) || 0)));
     const hardEligibilityScore = Math.max(
       0,
-      Math.min(100, Math.round(Number(hit.hardEligibilityScore) || matchScore))
+      Math.min(100, Math.round(Number(hit.hardEligibilityScore) || rawMatchScore))
     );
     const softAlignmentScore = Math.max(
       0,
-      Math.min(100, Math.round(Number(hit.softAlignmentScore) || matchScore))
+      Math.min(100, Math.round(Number(hit.softAlignmentScore) || rawMatchScore))
     );
     const eligibilityStatus = sanitizeEligibilityStatus(hit.eligibilityStatus, hardEligibilityScore);
+    const matchScore = calibrateTrackScore(
+      opp.category,
+      rawMatchScore,
+      hardEligibilityScore,
+      softAlignmentScore,
+      eligibilityStatus
+    );
     return {
       opportunityId: opp.opportunityId,
       matchScore,
@@ -589,7 +643,7 @@ export async function scoreOpportunitiesWithGemini(profile, opportunities) {
   }
 
   if (uncachedOpps.length > 0) {
-    const CHUNK_SIZE = 35;
+    const CHUNK_SIZE = 20;
     const chunks = [];
     for (let i = 0; i < uncachedOpps.length; i += CHUNK_SIZE) {
       chunks.push(uncachedOpps.slice(i, i + CHUNK_SIZE));
@@ -597,7 +651,7 @@ export async function scoreOpportunitiesWithGemini(profile, opportunities) {
 
     for (let i = 0; i < chunks.length; i += 1) {
       if (i > 0) {
-        await new Promise((r) => setTimeout(r, 300));
+        await new Promise((r) => setTimeout(r, 200));
       }
       const chunkResults = await scoreBatchWithGemini(ai, profile, chunks[i]);
       for (const scored of chunkResults) {
@@ -802,20 +856,21 @@ export async function runFitCheckWithGemini(params) {
       'Use an UNINFLATED SCORING MODEL and classify recommendationBand intentionally: Strong Fit / Target (73-94 + hard gates met), Stretch / Reach (55-72 or ultra-selective <5% tier), or Bridge Gaps First (<55 or missing hard gate). ' +
       'In freshnessAdvisory, remind the student clearly that admissions windows, rolling cutoffs, and job requisitions shift and must be verified on the official portal before submitting.',
     responseSchema,
-    depth: 'low',
+    depth: 'minimal',
+    timeoutMs: 18000,
   });
 
   const rawJson = (response.text ?? '{}').trim();
   const parsed = JSON.parse(rawJson);
 
-  const fitScore = Math.max(0, Math.min(100, Math.round(Number(parsed.fitScore) || 50)));
+  const rawFitScore = Math.max(0, Math.min(100, Math.round(Number(parsed.fitScore) || 50)));
   const hardEligibilityScore = Math.max(
     0,
-    Math.min(100, Math.round(Number(parsed.hardEligibilityScore) || fitScore))
+    Math.min(100, Math.round(Number(parsed.hardEligibilityScore) || rawFitScore))
   );
   const softAlignmentScore = Math.max(
     0,
-    Math.min(100, Math.round(Number(parsed.softAlignmentScore) || fitScore))
+    Math.min(100, Math.round(Number(parsed.softAlignmentScore) || rawFitScore))
   );
 
   const rawChecks = Array.isArray(parsed.eligibilityChecks) ? parsed.eligibilityChecks.slice(0, 8) : [];
@@ -837,6 +892,13 @@ export async function runFitCheckWithGemini(params) {
 
   const hasEligibilityGap = eligibilityChecks.some(
     (c) => c.category === 'Hard Eligibility' && c.status === 'Missing'
+  );
+  const fitScore = calibrateTrackScore(
+    targetType,
+    rawFitScore,
+    hardEligibilityScore,
+    softAlignmentScore,
+    hasEligibilityGap ? 'Eligibility Gap' : 'Likely Eligible'
   );
 
   return {
@@ -1031,7 +1093,8 @@ export async function generateComprehensiveOverviewWithGemini(params) {
       '- Enforce strict TRANSITIVE CALIBRATION across Reach -> Target -> High-Probability tiers and include concrete edgeCaseAdvisories. ' +
       '- For portalUrl, only provide stable official root/admissions/careers HTTPS URLs (never guess deep sub-paths that 404 or redirect to login). Note clearly in intakeOrTimeline against currentDate whether applications are open now or Upcoming.',
     responseSchema,
-    depth: 'low',
+    depth: 'minimal',
+    timeoutMs: 22000,
   });
 
   const rawJson = (response.text ?? '{}').trim();
@@ -1197,16 +1260,23 @@ export async function discoverCustomOpportunityWithGemini(params) {
   const rawUrl = String(parsed.sourceUrl ?? '');
   const sourceUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl.slice(0, 500) : '';
 
-  const matchScore = Math.max(0, Math.min(100, Math.round(Number(parsed.matchScore) || 70)));
+  const rawMatchScore = Math.max(0, Math.min(100, Math.round(Number(parsed.matchScore) || 70)));
   const hardEligibilityScore = Math.max(
     0,
-    Math.min(100, Math.round(Number(parsed.hardEligibilityScore) || matchScore))
+    Math.min(100, Math.round(Number(parsed.hardEligibilityScore) || rawMatchScore))
   );
   const softAlignmentScore = Math.max(
     0,
-    Math.min(100, Math.round(Number(parsed.softAlignmentScore) || matchScore))
+    Math.min(100, Math.round(Number(parsed.softAlignmentScore) || rawMatchScore))
   );
   const eligibilityStatus = sanitizeEligibilityStatus(parsed.eligibilityStatus, hardEligibilityScore);
+  const matchScore = calibrateTrackScore(
+    category,
+    rawMatchScore,
+    hardEligibilityScore,
+    softAlignmentScore,
+    eligibilityStatus
+  );
 
   const deadlineDate = String(parsed.deadlineDate ?? 'Rolling').slice(0, 40);
   const nowIso = new Date().toISOString();
