@@ -75,12 +75,115 @@ export function inferEligibilityRequirements(opp) {
   return 'Graduating Bachelor’s/Master’s student (or 0–2 yrs exp) · Valid work authorization in role country · Core stack & CS bar';
 }
 
+export function inferEstimatedSalary(opp) {
+  if (!opp || opp.category === "Master's") return '';
+  if (typeof opp.estimatedSalary === 'string' && opp.estimatedSalary.trim()) {
+    return opp.estimatedSalary.trim();
+  }
+  const text = `${opp.organization || ''} ${opp.title || ''} ${opp.location || ''}`.toLowerCase();
+  const isIntern = opp.category === 'Internship' || text.includes('intern') || text.includes('fellow');
+  const isIndia =
+    text.includes('india') ||
+    text.includes('bengaluru') ||
+    text.includes('bangalore') ||
+    text.includes('hyderabad') ||
+    text.includes('chennai') ||
+    text.includes('mumbai') ||
+    text.includes('delhi') ||
+    text.includes('pune') ||
+    text.includes('noida') ||
+    text.includes('kanpur');
+  const isEuOrUk =
+    text.includes('germany') ||
+    text.includes('berlin') ||
+    text.includes('munich') ||
+    text.includes('dresden') ||
+    text.includes('cologne') ||
+    text.includes('paris') ||
+    text.includes('france') ||
+    text.includes('amsterdam') ||
+    text.includes('netherlands') ||
+    text.includes('dublin') ||
+    text.includes('ireland') ||
+    text.includes('lisbon') ||
+    text.includes('london') ||
+    text.includes('uk') ||
+    text.includes('zurich');
+
+  const isFrontier =
+    text.includes('openai') ||
+    text.includes('anthropic') ||
+    text.includes('deepmind') ||
+    text.includes('stripe') ||
+    text.includes('databricks') ||
+    text.includes('scale ai') ||
+    text.includes('figma');
+  const isTier1Tech =
+    text.includes('google') ||
+    text.includes('microsoft') ||
+    text.includes('nvidia') ||
+    text.includes('amazon') ||
+    text.includes('atlassian') ||
+    text.includes('cohere') ||
+    text.includes('linear') ||
+    text.includes('cloudflare') ||
+    text.includes('mistral') ||
+    text.includes('hugging face') ||
+    text.includes('razorpay') ||
+    text.includes('flipkart') ||
+    text.includes('sarvam');
+  const isAcademic =
+    text.includes('iit') ||
+    text.includes('nit') ||
+    text.includes('iiit') ||
+    text.includes('iisc') ||
+    text.includes('university') ||
+    text.includes('research fellowship');
+
+  if (isIntern) {
+    if (isIndia) {
+      if (isAcademic) return 'Est. ₹8,000 – ₹20,000 / mo stipend';
+      if (isFrontier || text.includes('google') || text.includes('microsoft') || text.includes('amazon') || text.includes('atlassian')) {
+        return 'Est. ₹1.0L – ₹1.4L / mo stipend';
+      }
+      if (isTier1Tech) return 'Est. ₹55,000 – ₹1.0L / mo stipend';
+      return 'Est. ₹30,000 – ₹65,000 / mo stipend';
+    }
+    if (isEuOrUk) {
+      if (text.includes('london') || text.includes('uk')) return 'Est. £4,500 – £6,500 / mo';
+      return 'Est. €2,600 – €4,800 / mo';
+    }
+    if (isFrontier) return 'Est. $8,800 – $11,500 / mo (+ housing)';
+    if (isTier1Tech) return 'Est. $7,200 – $9,500 / mo';
+    return 'Est. $5,500 – $8,000 / mo';
+  }
+
+  if (isIndia) {
+    if (isFrontier || text.includes('google') || text.includes('atlassian') || text.includes('databricks') || text.includes('stripe')) {
+      return 'Est. ₹32L – ₹52L / yr (total comp)';
+    }
+    if (isTier1Tech) return 'Est. ₹24L – ₹40L / yr (total comp)';
+    return 'Est. ₹14L – ₹26L / yr (total comp)';
+  }
+  if (isEuOrUk) {
+    if (text.includes('london') || text.includes('uk')) return 'Est. £80k – £130k / yr';
+    return 'Est. €65k – €105k / yr';
+  }
+  if (isFrontier) return 'Est. $195k – $295k / yr (+ equity)';
+  if (isTier1Tech) return 'Est. $155k – $220k / yr (+ equity)';
+  return 'Est. $120k – $175k / yr';
+}
+
 export function enrichCatalogItemWithMetadata(opp, verifiedAtIso) {
   const rubric = TRACK_RUBRICS[opp.category] || TRACK_RUBRICS.Job;
   return {
     ...opp,
     trackRubricLabel: rubric.label,
     eligibilityRequirements: inferEligibilityRequirements(opp),
+    estimatedSalary:
+      opp.category === 'Internship' || opp.category === 'Job'
+        ? inferEstimatedSalary(opp)
+        : '',
     deadlineConfidence: opp.deadlineConfidence || inferDeadlineConfidence(opp),
     lastVerifiedAt: opp.lastVerifiedAt || verifiedAtIso || opp.discoveredAt || new Date().toISOString(),
   };
@@ -200,6 +303,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Python', 'PyTorch', 'Algorithms', 'Linear Algebra', 'Research Writing'],
     deadlineDate: '2027-03-31',
     windowStatus: 'Upcoming',
+    estimatedSalary: 'Est. ₹6,000 – ₹15,000 / mo stipend',
     sourceUrl: 'https://www.iitm.ac.in/',
     sourceType: 'Scheduled Crawl',
     description:
@@ -216,6 +320,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Python', 'C++', 'Machine Learning', 'Algorithms', 'Linux'],
     deadlineDate: '2027-02-28',
     windowStatus: 'Upcoming',
+    estimatedSalary: 'Est. ₹10,000 – ₹15,000 / mo stipend',
     sourceUrl: 'https://www.iitk.ac.in/',
     sourceType: 'Scheduled Crawl',
     description:
@@ -232,6 +337,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Python', 'PyTorch', 'C++', 'Distributed Systems', 'Statistics'],
     deadlineDate: '2027-03-15',
     windowStatus: 'Upcoming',
+    estimatedSalary: 'Est. ₹12,000 – ₹20,000 / mo stipend',
     sourceUrl: 'https://www.iisc.ac.in/admissions/',
     sourceType: 'Curated Catalog',
     description:
@@ -248,6 +354,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Python', 'C++', 'Java', 'React', 'Machine Learning'],
     deadlineDate: '2027-04-15',
     windowStatus: 'Upcoming',
+    estimatedSalary: 'Est. ₹5,000 – ₹12,000 / mo stipend',
     sourceUrl: 'https://www.nitk.ac.in/',
     sourceType: 'Curated Catalog',
     description:
@@ -264,6 +371,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Python', 'PyTorch', 'OpenCV', 'Transformers', 'Linux'],
     deadlineDate: '2027-03-20',
     windowStatus: 'Upcoming',
+    estimatedSalary: 'Est. ₹10,000 – ₹20,000 / mo stipend',
     sourceUrl: 'https://www.iiit.ac.in/',
     sourceType: 'Curated Catalog',
     description:
@@ -280,6 +388,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['C++', 'Java', 'Python', 'Algorithms', 'Data Structures', 'SQL'],
     deadlineDate: '2027-01-31',
     windowStatus: 'Open',
+    estimatedSalary: 'Est. ₹1.0L – ₹1.3L / mo stipend',
     sourceUrl: 'https://www.google.com/about/careers/applications/students/',
     sourceType: 'Scheduled Crawl',
     description:
@@ -296,6 +405,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['TypeScript', 'C#', 'Python', 'PyTorch', 'React', 'Azure'],
     deadlineDate: '2027-02-10',
     windowStatus: 'Open',
+    estimatedSalary: 'Est. ₹1.1L – ₹1.35L / mo stipend',
     sourceUrl: 'https://careers.microsoft.com/students/us/en',
     sourceType: 'Scheduled Crawl',
     description:
@@ -312,6 +422,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['C++', 'Python', 'CUDA', 'PyTorch', 'Linux'],
     deadlineDate: '2027-02-20',
     windowStatus: 'Open',
+    estimatedSalary: 'Est. ₹75,000 – ₹1.1L / mo stipend',
     sourceUrl: 'https://www.nvidia.com/en-in/about-nvidia/careers/',
     sourceType: 'Scheduled Crawl',
     description:
@@ -328,6 +439,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Go', 'Java', 'TypeScript', 'SQL', 'REST APIs', 'Docker'],
     deadlineDate: 'Rolling',
     windowStatus: 'Rolling',
+    estimatedSalary: 'Est. ₹45,000 – ₹70,000 / mo stipend',
     sourceUrl: 'https://razorpay.com/careers/',
     sourceType: 'Curated Catalog',
     description:
@@ -348,6 +460,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['C++', 'Java', 'Python', 'Go', 'Algorithms', 'Distributed Systems'],
     deadlineDate: '2027-02-15',
     windowStatus: 'Open',
+    estimatedSalary: 'Est. ₹32L – ₹48L / yr (total comp)',
     sourceUrl: 'https://www.google.com/about/careers/applications/students/',
     sourceType: 'Scheduled Crawl',
     description:
@@ -364,6 +477,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Python', 'TypeScript', 'C++', 'React', 'Azure', 'Distributed Systems'],
     deadlineDate: '2027-02-25',
     windowStatus: 'Open',
+    estimatedSalary: 'Est. ₹28L – ₹44L / yr (total comp)',
     sourceUrl: 'https://careers.microsoft.com/',
     sourceType: 'Scheduled Crawl',
     description:
@@ -380,6 +494,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Java', 'Go', 'Python', 'SQL', 'Kafka', 'Algorithms'],
     deadlineDate: 'Rolling',
     windowStatus: 'Rolling',
+    estimatedSalary: 'Est. ₹26L – ₹38L / yr (total comp)',
     sourceUrl: 'https://www.flipkart.com/',
     sourceType: 'Curated Catalog',
     description:
@@ -396,6 +511,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Python', 'PyTorch', 'Transformers', 'CUDA', 'FastAPI', 'Docker'],
     deadlineDate: 'Rolling',
     windowStatus: 'Rolling',
+    estimatedSalary: 'Est. ₹24L – ₹42L / yr (+ equity)',
     sourceUrl: 'https://www.sarvam.ai/',
     sourceType: 'Curated Catalog',
     description:
@@ -412,6 +528,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Java', 'TypeScript', 'React', 'Node.js', 'SQL', 'AWS'],
     deadlineDate: '2027-01-30',
     windowStatus: 'Open',
+    estimatedSalary: 'Est. ₹35L – ₹52L / yr (total comp)',
     sourceUrl: 'https://www.atlassian.com/company/careers',
     sourceType: 'Scheduled Crawl',
     description:
@@ -664,6 +781,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['TypeScript', 'Go', 'Java', 'SQL', 'REST APIs', 'Distributed Systems'],
     deadlineDate: '2027-01-18',
     windowStatus: 'Closing Soon',
+    estimatedSalary: 'Est. $8,800 – $10,500 / mo (US) · €4,200 – €5,500 / mo (EU)',
     sourceUrl: 'https://stripe.com/jobs/university',
     sourceType: 'Scheduled Crawl',
     description:
@@ -680,6 +798,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Python', 'PyTorch', 'JAX', 'Transformers', 'Distributed Training'],
     deadlineDate: '2027-01-25',
     windowStatus: 'Open',
+    estimatedSalary: 'Est. $9,500 – $11,500 / mo (US) · £5,500 – £7,000 / mo (UK)',
     sourceUrl: 'https://www.google.com/about/careers/applications/students/',
     sourceType: 'Scheduled Crawl',
     description:
@@ -696,6 +815,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Rust', 'Go', 'Linux', 'TCP/IP', 'Docker'],
     deadlineDate: 'Rolling',
     windowStatus: 'Rolling',
+    estimatedSalary: 'Est. $7,500 – $9,200 / mo (US) · €2,800 – €3,800 / mo (EU)',
     sourceUrl: 'https://www.cloudflare.com/careers/',
     sourceType: 'Curated Catalog',
     description:
@@ -716,6 +836,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Python', 'PyTorch', 'CUDA', 'C++', 'Distributed Systems'],
     deadlineDate: 'Rolling',
     windowStatus: 'Rolling',
+    estimatedSalary: 'Est. $220k – $310k / yr (+ equity)',
     sourceUrl: 'https://www.anthropic.com/careers',
     sourceType: 'Scheduled Crawl',
     description:
@@ -732,6 +853,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Scala', 'Java', 'Python', 'Kubernetes', 'Distributed Systems', 'SQL'],
     deadlineDate: '2027-01-30',
     windowStatus: 'Open',
+    estimatedSalary: 'Est. $185k – $245k / yr (US) · €85k – €120k / yr (EU)',
     sourceUrl: 'https://www.databricks.com/company/careers/university-recruiting',
     sourceType: 'Scheduled Crawl',
     description:
@@ -748,6 +870,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Python', 'PyTorch', 'Transformers', 'Distributed Training', 'Linux'],
     deadlineDate: 'Rolling',
     windowStatus: 'Rolling',
+    estimatedSalary: 'Est. €75k – €110k / yr',
     sourceUrl: 'https://www.deepl.com/en/jobs',
     sourceType: 'Curated Catalog',
     description:
@@ -764,6 +887,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Python', 'PyTorch', 'CUDA', 'TypeScript', 'Docker', 'REST APIs'],
     deadlineDate: 'Rolling',
     windowStatus: 'Rolling',
+    estimatedSalary: 'Est. €80k – €125k / yr (Paris) · £90k – £140k / yr (London)',
     sourceUrl: 'https://mistral.ai/careers/',
     sourceType: 'Curated Catalog',
     description:
@@ -780,6 +904,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['Python', 'C++', 'PyTorch', 'Docker', 'Kubernetes', 'Computer Vision'],
     deadlineDate: '2027-03-15',
     windowStatus: 'Open',
+    estimatedSalary: 'Est. €62k – €82k / yr',
     sourceUrl: 'https://www.siemens.com/en-us/company/jobs/',
     sourceType: 'Curated Catalog',
     description:
@@ -796,6 +921,7 @@ export const BASE_OPPORTUNITY_CATALOG = [
     requiredSkills: ['TypeScript', 'React', 'Node.js', 'PostgreSQL', 'GraphQL'],
     deadlineDate: 'Rolling',
     windowStatus: 'Rolling',
+    estimatedSalary: 'Est. $170k – $230k / yr (+ equity)',
     sourceUrl: 'https://linear.app/careers',
     sourceType: 'Curated Catalog',
     description:
@@ -815,6 +941,7 @@ export const CRAWL_DISCOVERY_WAVE = [
     requiredSkills: ['Python', 'PyTorch', 'C++', 'Algorithms', 'Research Writing'],
     deadlineDate: '2027-03-15',
     windowStatus: 'Upcoming',
+    estimatedSalary: 'Est. ₹10,000 – ₹15,000 / mo stipend',
     sourceUrl: 'https://home.iitd.ac.in/',
     sourceType: 'On-Demand Check',
     description:
@@ -831,6 +958,7 @@ export const CRAWL_DISCOVERY_WAVE = [
     requiredSkills: ['Java', 'C++', 'Python', 'Algorithms', 'AWS', 'Databases'],
     deadlineDate: '2027-02-15',
     windowStatus: 'Open',
+    estimatedSalary: 'Est. ₹1.0L – ₹1.25L / mo stipend',
     sourceUrl: 'https://www.amazon.jobs/en',
     sourceType: 'On-Demand Check',
     description:
@@ -863,6 +991,7 @@ export const CRAWL_DISCOVERY_WAVE = [
     requiredSkills: ['Python', 'PyTorch', 'Transformers', 'TypeScript', 'Docker'],
     deadlineDate: 'Rolling',
     windowStatus: 'Rolling',
+    estimatedSalary: 'Est. $150k – $200k / yr (US) · €75k – €105k / yr (EU)',
     sourceUrl: 'https://huggingface.co/',
     sourceType: 'On-Demand Check',
     description:

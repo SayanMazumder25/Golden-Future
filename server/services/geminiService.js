@@ -4,6 +4,7 @@ import {
   TRACK_RUBRICS,
   inferDeadlineConfidence,
   inferEligibilityRequirements,
+  inferEstimatedSalary,
 } from '../models/opportunityCatalog.js';
 
 const PRIMARY_GEMINI_MODEL = 'gemini-3.1-flash-lite';
@@ -976,7 +977,8 @@ export async function generateComprehensiveOverviewWithGemini(params) {
       intakeOrTimeline: { type: Type.STRING, description: 'e.g., Fall 2027 (Dec-Jan) or Winter 2027 (May-Jul)' },
       tuitionOrCompNote: {
         type: Type.STRING,
-        description: 'Tuition-free / public fee / scholarship note or compensation tier.',
+        description:
+          'For Master’s: tuition-free / public fee / scholarship note. For Internship or Job: explicit estimated salary/stipend range in local currency (e.g. "Est. ₹1.0L–₹1.3L / mo stipend" or "Est. ₹28L–₹44L / yr" or "Est. $180k–$240k / yr").',
       },
       whyItFits: { type: Type.STRING },
       watchOut: { type: Type.STRING, description: 'Edge case such as ECTS math check, German B2/C1, or visa note.' },
@@ -1091,6 +1093,7 @@ export async function generateComprehensiveOverviewWithGemini(params) {
       '- Return jobAndInternshipCases ONLY from locationPreferences.internshipLocations (for Internships) and locationPreferences.jobLocations (for Jobs). ' +
       '- For Internships, strictly honor locationPreferences.internshipHostTypes! When India + IITs/NITs/Colleges AND Companies are requested, include BOTH corporate internships (e.g. Google India, Microsoft IDC/MSR India, NVIDIA India, Flipkart, Razorpay, Amazon India, Sarvam AI) AND academic research internships (e.g. IIT Madras SFP, IIT Kanpur SURGE, IIT Bombay, IIT Delhi, IISc Bengaluru, IIIT Hyderabad CVIT/LTRC, NIT Trichy, NIT Surathkal, top regional colleges). ' +
       '- Enforce strict TRANSITIVE CALIBRATION across Reach -> Target -> High-Probability tiers and include concrete edgeCaseAdvisories. ' +
+      '- For every Internship and Job item, populate tuitionOrCompNote with a concrete, realistic estimated salary or monthly stipend range in the local market currency (e.g. Est. ₹1.0L–₹1.3L / mo, Est. ₹28L–₹42L / yr, Est. $180k–$240k / yr, Est. €70k–€100k / yr). ' +
       '- For portalUrl, only provide stable official root/admissions/careers HTTPS URLs (never guess deep sub-paths that 404 or redirect to login). Note clearly in intakeOrTimeline against currentDate whether applications are open now or Upcoming.',
     responseSchema,
     depth: 'minimal',
@@ -1172,6 +1175,11 @@ export async function discoverCustomOpportunityWithGemini(params) {
       requiredSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
       deadlineDate: { type: Type.STRING, description: 'e.g., 2027-05-31 or Rolling' },
       windowStatus: { type: Type.STRING, description: 'One of: Open, Closing Soon, Rolling, Upcoming' },
+      estimatedSalary: {
+        type: Type.STRING,
+        description:
+          "For Internship or Job, provide a realistic estimated monthly stipend or annual compensation range in local currency (e.g., 'Est. ₹1.0L – ₹1.3L / mo stipend' or 'Est. $170k – $225k / yr'); return '' for Master's.",
+      },
       sourceUrl: { type: Type.STRING, description: 'Official HTTPS portal URL for the program or company careers.' },
       matchScore: { type: Type.INTEGER },
       hardEligibilityScore: { type: Type.INTEGER },
@@ -1198,6 +1206,7 @@ export async function discoverCustomOpportunityWithGemini(params) {
       'requiredSkills',
       'deadlineDate',
       'windowStatus',
+      'estimatedSalary',
       'sourceUrl',
       'matchScore',
       'hardEligibilityScore',
@@ -1298,6 +1307,18 @@ export async function discoverCustomOpportunityWithGemini(params) {
     deadlineConfidence: inferDeadlineConfidence({ deadlineDate, windowStatus }),
     lastVerifiedAt: nowIso,
     trackRubricLabel: rubric.label,
+    estimatedSalary:
+      category === 'Internship' || category === 'Job'
+        ? String(
+            parsed.estimatedSalary ||
+              inferEstimatedSalary({
+                category,
+                title: parsed.title || query,
+                organization: parsed.organization || query,
+                location: parsed.location || preferredLocation,
+              })
+          ).slice(0, 120)
+        : '',
     sourceUrl,
     matchScore,
     hardEligibilityScore,

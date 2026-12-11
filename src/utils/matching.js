@@ -84,6 +84,144 @@ export function inferEligibilityRequirements(opp) {
   return 'Graduating degree / 0–2 yrs exp · Valid regional work authorization · Production CS & coding bar';
 }
 
+export function inferEstimatedSalary(opp) {
+  if (!opp || opp.category === "Master's") return '';
+  if (typeof opp.estimatedSalary === 'string' && opp.estimatedSalary.trim()) {
+    return opp.estimatedSalary.trim();
+  }
+  const text = `${opp.organization || ''} ${opp.title || ''} ${opp.location || ''}`.toLowerCase();
+  const isIntern = opp.category === 'Internship' || text.includes('intern') || text.includes('fellow');
+  const isIndia =
+    text.includes('india') ||
+    text.includes('bengaluru') ||
+    text.includes('bangalore') ||
+    text.includes('hyderabad') ||
+    text.includes('chennai') ||
+    text.includes('mumbai') ||
+    text.includes('delhi') ||
+    text.includes('pune') ||
+    text.includes('noida') ||
+    text.includes('kanpur');
+  const isEuOrUk =
+    text.includes('germany') ||
+    text.includes('berlin') ||
+    text.includes('munich') ||
+    text.includes('dresden') ||
+    text.includes('cologne') ||
+    text.includes('paris') ||
+    text.includes('france') ||
+    text.includes('amsterdam') ||
+    text.includes('netherlands') ||
+    text.includes('dublin') ||
+    text.includes('ireland') ||
+    text.includes('lisbon') ||
+    text.includes('london') ||
+    text.includes('uk') ||
+    text.includes('zurich');
+
+  const isFrontier =
+    text.includes('openai') ||
+    text.includes('anthropic') ||
+    text.includes('deepmind') ||
+    text.includes('stripe') ||
+    text.includes('databricks') ||
+    text.includes('scale ai') ||
+    text.includes('figma');
+  const isTier1Tech =
+    text.includes('google') ||
+    text.includes('microsoft') ||
+    text.includes('nvidia') ||
+    text.includes('amazon') ||
+    text.includes('atlassian') ||
+    text.includes('cohere') ||
+    text.includes('linear') ||
+    text.includes('cloudflare') ||
+    text.includes('mistral') ||
+    text.includes('hugging face') ||
+    text.includes('razorpay') ||
+    text.includes('flipkart') ||
+    text.includes('sarvam');
+  const isAcademic =
+    text.includes('iit') ||
+    text.includes('nit') ||
+    text.includes('iiit') ||
+    text.includes('iisc') ||
+    text.includes('university') ||
+    text.includes('research fellowship');
+
+  if (isIntern) {
+    if (isIndia) {
+      if (isAcademic) return 'Est. ₹8,000 – ₹20,000 / mo stipend';
+      if (
+        isFrontier ||
+        text.includes('google') ||
+        text.includes('microsoft') ||
+        text.includes('amazon') ||
+        text.includes('atlassian')
+      ) {
+        return 'Est. ₹1.0L – ₹1.4L / mo stipend';
+      }
+      if (isTier1Tech) return 'Est. ₹55,000 – ₹1.0L / mo stipend';
+      return 'Est. ₹30,000 – ₹65,000 / mo stipend';
+    }
+    if (isEuOrUk) {
+      if (text.includes('london') || text.includes('uk')) return 'Est. £4,500 – £6,500 / mo';
+      return 'Est. €2,600 – €4,800 / mo';
+    }
+    if (isFrontier) return 'Est. $8,800 – $11,500 / mo (+ housing)';
+    if (isTier1Tech) return 'Est. $7,200 – $9,500 / mo';
+    return 'Est. $5,500 – $8,000 / mo';
+  }
+
+  if (isIndia) {
+    if (
+      isFrontier ||
+      text.includes('google') ||
+      text.includes('atlassian') ||
+      text.includes('databricks') ||
+      text.includes('stripe')
+    ) {
+      return 'Est. ₹32L – ₹52L / yr (total comp)';
+    }
+    if (isTier1Tech) return 'Est. ₹24L – ₹40L / yr (total comp)';
+    return 'Est. ₹14L – ₹26L / yr (total comp)';
+  }
+  if (isEuOrUk) {
+    if (text.includes('london') || text.includes('uk')) return 'Est. £80k – £130k / yr';
+    return 'Est. €65k – €105k / yr';
+  }
+  if (isFrontier) return 'Est. $195k – $295k / yr (+ equity)';
+  if (isTier1Tech) return 'Est. $155k – $220k / yr (+ equity)';
+  return 'Est. $120k – $175k / yr';
+}
+
+export function estimateSalaryAnnualUsdRank(opp) {
+  if (!opp || opp.category === "Master's") return -1;
+  const label = inferEstimatedSalary(opp);
+  if (!label) return -1;
+  const primarySegment = label.split('·')[0] || label;
+  const isMonthly = /\/\s*mo/i.test(primarySegment);
+  const matches = [...primarySegment.matchAll(/([$€£₹])\s*([\d,.]+)\s*([kKlL]?)/g)];
+  if (matches.length === 0) return 0;
+
+  const usdValues = matches.map((m) => {
+    const sym = m[1];
+    const num = Number(String(m[2]).replace(/,/g, '')) || 0;
+    const unit = (m[3] || '').toLowerCase();
+    let val = num;
+    if (unit === 'k') val *= 1000;
+    else if (unit === 'l') val *= 100000;
+    if (isMonthly) val *= 12;
+    if (sym === '₹') return val / 84;
+    if (sym === '€') return val * 1.08;
+    if (sym === '£') return val * 1.27;
+    return val;
+  });
+
+  const avg = usdValues.reduce((a, b) => a + b, 0) / usdValues.length;
+  return Math.round(avg);
+}
+
 export function deriveHardEligibilityFromProfile(profile, opp) {
   const hasGpa = Boolean((profile?.gpa || '').trim());
   const hasDegree = Boolean((profile?.degreeYear || '').trim());
@@ -164,6 +302,10 @@ export function catalogItemToUnscoredOpportunity(opp, studentId) {
     lastVerifiedAt: opp.lastVerifiedAt || opp.discoveredAt || null,
     trackRubricLabel: opp.trackRubricLabel || rubric.label,
     eligibilityRequirements: inferEligibilityRequirements(opp),
+    estimatedSalary:
+      opp.category === 'Internship' || opp.category === 'Job'
+        ? inferEstimatedSalary(opp)
+        : '',
     eligibilityStatus: 'Conditional / Verify Cutoff',
     eligibilityNotes: inferEligibilityRequirements(opp),
     recommendationBand: 'Stretch / Reach',
@@ -276,6 +418,10 @@ export function computeBaselineMatch(profile, opp, studentId) {
     lastVerifiedAt: opp.lastVerifiedAt || opp.discoveredAt || null,
     trackRubricLabel: opp.trackRubricLabel || rubric.label,
     eligibilityRequirements: inferEligibilityRequirements(opp),
+    estimatedSalary:
+      opp.category === 'Internship' || opp.category === 'Job'
+        ? inferEstimatedSalary(opp)
+        : '',
     hardEligibilityScore: hardMeta.hardEligibilityScore,
     softAlignmentScore,
     eligibilityStatus: hardMeta.eligibilityStatus,
@@ -294,6 +440,10 @@ export function computeBaselineMatch(profile, opp, studentId) {
 export function enrichOpportunityViewModel(opp, profile, catalogMeta) {
   const rubric = TRACK_RUBRICS[opp.category] || TRACK_RUBRICS.Job;
   const hasProfile = hasStudentProfileData(profile);
+  const resolvedSalary =
+    opp.category === 'Internship' || opp.category === 'Job'
+      ? opp.estimatedSalary || catalogMeta?.estimatedSalary || inferEstimatedSalary(opp)
+      : '';
   const mergedBase = {
     ...opp,
     deadlineConfidence:
@@ -303,6 +453,7 @@ export function enrichOpportunityViewModel(opp, profile, catalogMeta) {
     trackRubricLabel: opp.trackRubricLabel || catalogMeta?.trackRubricLabel || rubric.label,
     eligibilityRequirements:
       opp.eligibilityRequirements || catalogMeta?.eligibilityRequirements || inferEligibilityRequirements(opp),
+    estimatedSalary: resolvedSalary,
   };
 
   if (!hasProfile || !(Number(opp.matchScore) > 0)) {

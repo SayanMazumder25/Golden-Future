@@ -666,8 +666,8 @@ async function handleTrackItem(item) {
 
                 <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 pt-1">
                   <span>
-                    <span class="font-medium text-slate-700">Economics / Stipend:</span>
-                    {{ item.tuitionOrCompNote }}
+                    <span class="font-medium text-slate-700">Est. Salary / Stipend:</span>
+                    <span class="font-mono tabular-nums text-emerald-800 font-medium ml-1">{{ item.tuitionOrCompNote }}</span>
                   </span>
                   <span aria-hidden="true">·</span>
                   <span>

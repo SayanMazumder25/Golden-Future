@@ -1,6 +1,7 @@
 <script setup>
 import { computed, ref } from 'vue';
 import {
+  ArrowUpDown,
   Bookmark,
   CheckCircle2,
   ChevronDown,
@@ -16,6 +17,7 @@ import {
   Sparkles,
   Target,
 } from 'lucide-vue-next';
+import { estimateSalaryAnnualUsdRank } from '../utils/matching.js';
 
 const props = defineProps({
   opportunities: {
@@ -62,6 +64,7 @@ const trackFilter = ref('All');
 const locationFilter = ref('All');
 const hostFilter = ref('all');
 const fitFilter = ref('all');
+const sortBy = ref('fit');
 const viewMode = ref('all');
 const showShortlistPanel = ref(true);
 const openNowOnly = ref(false);
@@ -225,6 +228,7 @@ function resetFilters() {
   locationFilter.value = 'All';
   hostFilter.value = 'all';
   fitFilter.value = 'all';
+  sortBy.value = 'fit';
   viewMode.value = 'all';
   openNowOnly.value = false;
   searchQuery.value = '';
@@ -297,6 +301,7 @@ const visibleOpportunities = computed(() => {
         opp.organization,
         opp.location,
         opp.category,
+        opp.estimatedSalary || '',
         opp.trackRubricLabel || '',
         opp.recommendationBand || '',
         ...(opp.domainTags || []),
@@ -307,6 +312,21 @@ const visibleOpportunities = computed(() => {
       return haystack.includes(q);
     })
     .sort((a, b) => {
+      if (sortBy.value === 'salary_desc') {
+        const salDiff = estimateSalaryAnnualUsdRank(b) - estimateSalaryAnnualUsdRank(a);
+        if (salDiff !== 0) return salDiff;
+      } else if (sortBy.value === 'deadline') {
+        const rankDeadline = (opp) => {
+          const d = String(opp.deadlineDate || '').trim();
+          const isIso = /^\d{4}-\d{2}-\d{2}$/.test(d);
+          if (opp.windowStatus === 'Upcoming') return isIso ? `3-${d}` : '4-upcoming';
+          if (isIso) return `0-${d}`;
+          return '1-rolling';
+        };
+        const da = rankDeadline(a);
+        const db = rankDeadline(b);
+        if (da !== db) return da.localeCompare(db);
+      }
       const aUpcoming = a.windowStatus === 'Upcoming' ? 1 : 0;
       const bUpcoming = b.windowStatus === 'Upcoming' ? 1 : 0;
       if (aUpcoming !== bUpcoming) return aUpcoming - bUpcoming;
@@ -546,6 +566,14 @@ function toggleShortlistView() {
               <span class="text-slate-800 font-medium break-words">{{ item.organization }}</span>
               <span aria-hidden="true">·</span>
               <span class="font-mono tabular-nums">Due {{ item.deadlineDate }}</span>
+              <template
+                v-if="(item.category === 'Internship' || item.category === 'Job') && item.estimatedSalary"
+              >
+                <span aria-hidden="true">·</span>
+                <span class="font-mono tabular-nums font-medium text-emerald-800">
+                  {{ item.estimatedSalary }}
+                </span>
+              </template>
               <template v-if="item.matchScore > 0">
                 <span aria-hidden="true">·</span>
                 <span class="font-mono tabular-nums font-semibold text-slate-800">
@@ -750,6 +778,20 @@ function toggleShortlistView() {
               <option value="saved">Saved &amp; Applied Only</option>
             </select>
           </div>
+
+          <!-- Sort Selector -->
+          <div class="inline-flex items-center gap-1.5 w-full sm:w-auto">
+            <ArrowUpDown class="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <select
+              v-model="sortBy"
+              aria-label="Sort opportunities"
+              class="w-full sm:w-auto rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 focus:border-indigo-600 focus:outline-none"
+            >
+              <option value="fit">Sort: Best Fit First</option>
+              <option value="salary_desc">Sort: Highest Est. Salary</option>
+              <option value="deadline">Sort: Earliest Deadline</option>
+            </select>
+          </div>
         </div>
 
         <!-- Keyword Search -->
@@ -868,6 +910,16 @@ function toggleShortlistView() {
             <p class="text-sm text-slate-600 leading-relaxed max-w-3xl break-words">
               {{ opp.matchExplanation }}
             </p>
+
+            <div
+              v-if="(opp.category === 'Internship' || opp.category === 'Job') && opp.estimatedSalary"
+              class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs pt-0.5 break-words"
+            >
+              <span class="font-medium text-slate-700">Est. Salary / Stipend:</span>
+              <span class="font-mono tabular-nums font-semibold text-emerald-800">
+                {{ opp.estimatedSalary }}
+              </span>
+            </div>
 
             <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 pt-1 break-words">
               <span class="text-slate-700 font-medium">Core Stack / Topics:</span>

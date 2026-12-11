@@ -673,6 +673,7 @@ async function runOnDemandCheckAndScore(targetProfile, runCrawl) {
       lastVerifiedAt: item.lastVerifiedAt,
       trackRubricLabel: item.trackRubricLabel,
       eligibilityRequirements: item.eligibilityRequirements,
+      estimatedSalary: item.estimatedSalary || '',
       hardEligibilityScore: item.hardEligibilityScore,
       softAlignmentScore: item.softAlignmentScore,
       eligibilityStatus: item.eligibilityStatus,
@@ -992,6 +993,10 @@ async function handleDiscoverCustom(queryText, category, preferredLocation) {
     });
 
     const item = data.opportunity;
+    const nextMetaMap = new Map(catalogMetaById.value);
+    nextMetaMap.set(item.opportunityId, item);
+    catalogMetaById.value = nextMetaMap;
+
     const newTracked = {
       studentId: profile.value.uid,
       opportunityId: item.opportunityId,
@@ -1006,6 +1011,7 @@ async function handleDiscoverCustom(queryText, category, preferredLocation) {
       deadlineConfidence: item.deadlineConfidence,
       lastVerifiedAt: item.lastVerifiedAt,
       trackRubricLabel: item.trackRubricLabel,
+      estimatedSalary: item.estimatedSalary || '',
       hardEligibilityScore: item.hardEligibilityScore,
       softAlignmentScore: item.softAlignmentScore,
       eligibilityStatus: item.eligibilityStatus,
